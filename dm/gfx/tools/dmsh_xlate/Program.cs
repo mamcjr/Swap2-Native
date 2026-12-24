@@ -7,6 +7,8 @@
 // Usage: dmsh_xlate <job.json> <output dir>
 //   Job: [{ "key", "stage": "vs|ps|cs", "code": machine code file (graphics = 0x50-byte SPH + instructions, compute = instructions),
 //           "arch": "sm86" for Ampere code (NVN2, Switch 2: a 0x80-byte SPH and 128-bit instructions; absent = Maxwell),
+//           "nvn2_cs": an NVN2 compute shader's c[0] layout from its control section (+0xb1, +0xb2, +0xb3, the size +0xba, the eight root tables' bytes, +0xb4, +0xb5, +0xb6;
+//           dmsh_build.py job_for, IGpuAccessor.QueryAmpereComputeC0Layout),
 //           "tex": { "slot": "2d|2darray|cube|cubearray|3d|buffer|1d|1darray|2dms|2dmsarray", ... }, "img": { "slot": { "type", "fmt" } },
 //           "attr": { "location": "float|sint|uint" }, "fout": { "target": "float|sint|uint" }, "local": [x, y, z],
 //           Android Vulkan only (absent for Apple): "subgroup_size": n, "ssbo_align": bytes, "gs_passthrough": false, "shared_max": bytes, "nonuniform_index": true,
@@ -224,7 +226,7 @@ static class SwshXlate
         int prim = Array.IndexOf(layout, -1, 3), pad = Array.IndexOf(layout, -2, 3);
         int planeEnd = prim >= 0 ? prim : pad >= 0 ? pad : layout.Length, primEnd = pad >= 0 ? pad : layout.Length;
         var vertex = layout[3..planeEnd].Where(c => c >= 4 && c < 132).Select(c => (c - 4) >> 2).Concat(pad >= 0 ? layout[(pad + 1)..] : Array.Empty<int>()).Distinct().OrderBy(g => g);
-        var primitive = prim >= 0 ? layout[(prim + 1)..primEnd].Where(c => c >= 4).Select(c => (c - 4) >> 2).Distinct().OrderBy(g => g) : Enumerable.Empty<int>();
+        var primitive = prim >= 0 ? layout[(prim + 1)..primEnd].Where(c => c >= 4 && c < 132).Select(c => (c - 4) >> 2).Distinct().OrderBy(g => g) : Enumerable.Empty<int>();
         return new JsonObject
         {
             ["max_vertices"] = layout[0], ["max_primitives"] = layout[1],

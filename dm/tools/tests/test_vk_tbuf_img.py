@@ -38,7 +38,11 @@ class TbufImg(unittest.TestCase):
     def test_copy_regions(self):
         f = body(self.t, 'void vka_tbuf_img_refresh(')
         self.assertIn('rg[nr++] = (VkBufferImageCopy){off, ROW, full,', f)
-        self.assertIn('off + (VkDeviceSize)full * ROW * t.texel, rem, 1,', f)
+        # pieces in several segments: a partial first row at its column, whole rows, a partial last row; each piece on a texel boundary
+        self.assertIn('{(int32_t)c, (int32_t)r, 0}, {m, 1, 1}', f)
+        self.assertIn('{0, (int32_t)r, 0}, {(uint32_t)k, 1, 1}', f)
+        self.assertIn('got % t.texel', f)
+        self.assertIn('vk.vkCmdCopyBufferToImage(cb, pbuf,', f)
         i, j, k = f.index('vka_barrier(cb);'), f.index('vk.vkCmdCopyBufferToImage(cb'), f.rindex('vka_barrier(cb);')
         self.assertTrue(i < j < k, 'the copy sits between two full barriers')
 

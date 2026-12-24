@@ -20,7 +20,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
     //     and a point (which cannot be degenerate) is index 0 with CullPrimitiveEXT set (MeshShaderInfo.PrimitiveVertices: 1 points, 3 triangles);
     //     with a GL depth constant (MeshShaderInfo.GlDepthSpecId), z' = z / 2 + w / 2 of every vertex when it is true, as vk_android_spv.gl_depth does a vertex shader's
     // Outputs: the position in a per-vertex block array (BuiltIn Position, then BuiltIn PointSize when the planes have the point size), one vec4 array per per-vertex generic location at Location g (as this translator's vertex
-    // shaders number theirs), one vec4 array per per-primitive location at Location g decorated PerPrimitiveEXT, PrimitiveTriangleIndicesEXT uvec3[max primitives]
+    // shaders number theirs), one vec4 array per per-primitive location at Location g decorated PerPrimitiveEXT, the primitive ID (BuiltIn PrimitiveId, PerPrimitiveEXT int[max primitives]) when the layout has its plane, PrimitiveTriangleIndicesEXT uvec3[max primitives]
     // (points: PrimitivePointIndicesEXT uint[max primitives] and CullPrimitiveEXT bool[max primitives]).
     // SPIR-V 1.4: the entry point lists every global variable.
     // Dropped from switch2mac's Metal path: the per-vertex outputs at every location 0-5 whether written or not (Metal refused a mesh pipeline missing a fragment
@@ -52,7 +52,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction pWg = context.TypePointer(StorageClass.Workgroup, tU32);
             SpvInstruction pOutF32 = context.TypePointer(StorageClass.Output, tF32), pOutVec4 = context.TypePointer(StorageClass.Output, tVec4);
 
-            SpvInstruction posVar = null, idxVar = null, cullVar = null;
+            SpvInstruction posVar = null, idxVar = null, cullVar = null, primIdVar = null;
             bool points = mesh.IsMesh && mesh.PrimitiveVertices == 1;
             bool pointSize = mesh.IsMesh && mesh.Planes.Contains(MeshShaderInfo.PointSizePlane);
             Dictionary<int, SpvInstruction> generics = new(), primGenerics = new();
@@ -97,6 +97,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.AddGlobalVariable(v);
                     primGenerics[g] = v;
                     io.Add(v);
+                }
+
+                if (mesh.PrimitivePlanes.Contains(MeshShaderInfo.PrimitiveIdPlane))
+                {
+                    primIdVar = context.Variable(context.TypePointer(StorageClass.Output, context.TypeArray(context.TypeS32(), U((uint)mesh.MaxPrimitives))), StorageClass.Output);
+                    context.Decorate(primIdVar, Decoration.BuiltIn, (SpvLiteralInteger)BuiltIn.PrimitiveId);
+                    context.Decorate(primIdVar, Decoration.PerPrimitiveEXT);
+                    context.Name(primIdVar, "mesh_primitive_id");
+                    context.AddGlobalVariable(primIdVar);
+                    io.Add(primIdVar);
                 }
 
                 idxVar = context.Variable(context.TypePointer(StorageClass.Output, context.TypeArray(points ? tU32 : tUVec3, U((uint)mesh.MaxPrimitives))), StorageClass.Output);
@@ -213,13 +223,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     });
                 }
 
-                if (primGenerics.Count != 0)
+                if (primGenerics.Count != 0 || primIdVar != null)
                 {
                     ForEach(lid, mesh.MaxPrimitives, t =>
                     {
                         foreach (SpvInstruction g in primGenerics.Values)
                         {
                             context.Store(context.AccessChain(pOutVec4, g, t), init);
+                        }
+
+                        if (primIdVar != null)   // a primitive whose ID the program does not write reads 0, not an undefined value
+                        {
+                            context.Store(context.AccessChain(context.TypePointer(StorageClass.Output, context.TypeS32()), primIdVar, t), context.Constant(context.TypeS32(), 0));
                         }
                     });
                 }
@@ -335,7 +350,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     Guarded(context.LogicalNot(tBool, isVertex), () => Scatter(context.ISub(tU32, word, U((uint)mesh.PrimitiveBaseWord)), mesh.PrimitiveChunkWords, mesh.MaxPrimitives,
                         mesh.PrimitivePlanes, (t, plane) =>
                         {
-                            if (plane != MeshShaderInfo.NoOutput)
+                            if (plane == MeshShaderInfo.PrimitiveIdPlane)
+                            {
+                                context.Store(context.AccessChain(context.TypePointer(StorageClass.Output, context.TypeS32()), primIdVar, t), context.Bitcast(context.TypeS32(), value));
+                            }
+                            else if (plane != MeshShaderInfo.NoOutput)
                             {
                                 context.Store(context.AccessChain(pOutF32, primGenerics[(plane - 4) >> 2], t, U((uint)(plane & 3))), f);
                             }

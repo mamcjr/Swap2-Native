@@ -77,6 +77,19 @@ class TaskMesh(unittest.TestCase):
         t = ss.mesh_facts('t', 'ts', nvn2(6)[0], code, keys, {('t', 'm', 'task')})
         self.assertEqual(t['mesh'], [0, 0, 0]); self.assertEqual(t['pair'], ['m'])
 
+    def test_per_primitive_primitive_id(self):
+        # Resident Evil Requiem's 1,346 mesh programs: the second header writes the primitive ID (0x35 bit 0) and generic 1 x. Code 133, before the generic values;
+        # the flat inputs of the pixel shader are still compared without it. The layer (bit 1) per primitive stays unknown: a red line and no layout
+        ctl, code = self.mesh(); code = bytearray(code); code[0x80 + 0x35] = 0x01
+        ps = bytearray(0x100); ps[0x18] = 0x02 | 0x08; ps[0x19] = 0x01   # generic 0 x y perspective, generic 1 x flat
+        keys = {'m': ('/a', 'ms', ctl, bytes(code)), 'p': ('/a', 'ps', b'', bytes(ps))}
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            f = ss.mesh_facts('m', 'ms', ctl, bytes(code), keys, {('m', 'p', 'mesh')})
+        self.assertEqual(f['mesh'], [128, 64, 256, 0, 1, 2, 3, 4, 5, -1, 133, 8]); self.assertNotIn('[RED]', log.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            code[0x80 + 0x35] = 0x03; g = ss.mesh_facts('m', 'ms', ctl, bytes(code), keys, {('m', 'p', 'mesh')})
+        self.assertIn('[RED] ms program m', log.getvalue()); self.assertNotIn('mesh', g)
+
     def test_points_with_point_size(self):
         # Zelda's 2582bd7ea6490d33: output map 0x35 = 0xf8 (point size, then position), control +0x5f = 1 (points): the point size is plane 132, before position
         ctl, code = self.mesh(); code = bytearray(code); ctl = bytearray(ctl)
