@@ -296,6 +296,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ## Render targets, passes and clears
 
+### Buffer textures of task and mesh programs, and buffers in several segments (Android)
+
+- **Symptom:** (Android) `[RED] vk: shader … binding …: texture ID … has no view of shape 0x1: it reads as unbound (… target 10 …)` for a mesh program, and `[RED] vk: buffer texture ID … at …: its … bytes are not in one segment of placed guest memory: not copied into its image`; what those programs draw is missing or dark.
+- **Cause:** the row copy of [Buffer textures read by 1D integer fetches on the Vulkan replay](#buffer-textures-read-by-1d-integer-fetches-on-the-vulkan-replay) took an unflagged binding (a handle in a uniform buffer, which the builder does not flag) only for a compute dispatch (`DM_VK_TBUF_IMG_ANY=2`), so a task or mesh program's tables read as zeros. And the copy read the buffer from one placed segment only, while a buffer in a virtual pool is no placed segment at all: its pages map separate physical pools (each placed as a segment of its own), and some pages may map nothing.
+- **Fix:** `vka_draw.c` `tbuf_stage_cs` gives task and mesh stages the copy as compute (they read their tables as a compute does and are drawn far less often than materials); `vka_tbuf.c` resolves each piece as a buffer binding does (`vka_gpu_addr_run`: a placed segment, or a virtual pool's page table), copies the buffer piece by piece (each piece on a texel boundary: a partial first row, whole rows, a partial last row), and leaves a virtual pool's unmapped pages as zeros (`hle_nvn.c nvn_sparse_hole`; the image is cleared first), as the GPU reads a sparse pool's holes and as `nvn_sparse_copy` fills them.
+- **Check:** `python3 -m unittest dm/tools/tests/test_vk_tbuf_img.py`; the region split was checked by a simulation over 2,000 random buffers and cuts (every element copied once, in order).
+- **Found on:** [FINAL FANTASY VII REBIRTH](../../dm/games/04008BE0262BC000/README.md): its mesh program `edb840f7384dd61e` (about 48 draws a frame after the opening) reads a 1,024-texel and a 3,145,728-texel table this way; its 40 MB buffer texture is in a virtual pool, copied from 327 pieces, 15 of them holes. On the POCO (2026-12-22) both red lines are gone and the scene after the opening draws 83 mesh draws a frame instead of 48; the scene itself is still dark (its own open item).
+
 ### Transient render targets shared by storage
 
 - **Symptom:** ≈13 MB/frame leak.
@@ -1215,6 +1223,15 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades; Super Mario Galax
 - **Fix:** `vk_shaders.py` builds a variant `vk_<key>_d` with that output at `[[color(0), index(1)]]`, which the host takes for pipelines whose blend reads source 1.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md).
 
+### Dual-source modules derived on Android when the library has none
+
+- **Symptom:** (Android) `[RED] a SRC1 blend factor with no dual-source module …: the second source reads as zero`, and what that pass blends turns black or wrong: a fog apply with `ONE, SRC1_COLOR` multiplies the scene by zero.
+- **Cause:** the replay took a dual-source pixel module (`DMSH_VK_MOD_DUAL`) only from the library, which builds one only for the shaders in the profile's `dual_want.tsv`; a game without a row for the shader blended with zero for the second source.
+- **Fix:** `vka_shader.c` `vka_shader_dual` derives the module at the pipeline's first ask from the base one, for a pixel shader that writes exactly colours 0 and 1: `vka_spv_dual_source` (`vka_spvpatch.c`) moves output 1 to Location 0, Index 1, the same edit as `vk_android_spv.py` `dual_source`. A shader that cannot be rewritten is logged once and blends as before. The library's module, where there is one, is still taken first.
+- **Check:** `t_android_spvpatch`: a two-output pixel shader gets one decoration (both outputs at Location 0, one Index 1, valid for `spirv-val`); a rewritten module and a one-output shader are refused.
+- **Found on:** [FINAL FANTASY VII REBIRTH](../../dm/games/04008BE0262BC000/README.md): the fog apply `69a150697bc62cc0`.
+- **Open:** the Mac takes the second entry point only from `dual_want.tsv` (`dmsh_build.py` `fs_dual`), so the same pass there still needs a row (and the shader rebuilt).
+
 ### Scaled and three-component vertex formats
 
 - **Symptom:** Metal's validation aborts on a buffer layout no mapped attribute uses.
@@ -1775,6 +1792,15 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
   - `nvnCommandBufferMultiDrawMeshTasksIndirect`, `MultiDrawMeshTasksIndirectCount` and the 3D forms are still on the stub: their signatures are not confirmed, and no run has shown them called.
   - The Mac host keeps every mesh draw on the stub.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (from the analysis of ocarina-recomp, the same `main` build; not yet run on the phone).
+
+### NVN2 3D mesh draws and the first dimension's count at c0 + 0x8e0
+
+- **Symptom:** `[RED] NVN unimplemented function called: nvnCommandBufferDrawMeshTasks3DIndirect` (or `…3D`), and nothing drawn by mesh programs.
+- **Cause:** the 3D forms (Unreal's `RHIDispatchMeshShader(x, y, z)` and `RHIDispatchIndirectMeshShader`) were on the stub. A mesh program built for them takes its linear workgroup index modulo the first dimension's count, which the driver gives it at c0 + 0x8e0, and gives 0xffffffff when that word is 0, which the host left it.
+- **Fix:** `hle_nvn.c` records both as mesh draws (`NVN_MESH_3D` in `p_draw.pad`): the direct one as x·y·z workgroups in one dimension with x kept, the indirect one with its `{x, y, z}` record's address. The replay writes x at c0 + 0x8e0 of the mesh stage (`vka_bind.h` `VKA_C0_MESH_GROUPS_X`, `vka_bstate.mesh_x`; 0 for every other draw), and 0xffffffff for an indirect draw, whose x is only in GPU memory (the modulo then leaves the index as it is, equal while y = z = 1). The compute fallback reads a 3D record's x as the count.
+- **Check:** `t_android_shlib`: the word is 0 for a draw that is not 3D and x for a 3D one.
+- **Found on:** [FINAL FANTASY VII REBIRTH](../../dm/games/04008BE0262BC000/README.md): 2,986 of its 3,414 mesh programs read the word; about 49 mesh program binds a frame in the opening.
+- **Open:** a program that uses the second or third dimension would need their words (none known); y and z of an indirect record are assumed 1; 1,755 of that game's mesh programs are not in its library (1,379 without a mesh layout, 376 with stage memory mode 0xb800, which needs the translator), so many of its mesh draws still have no shader. Zelda: Ocarina of Time, Mario Kart World and Splatoon Raiders share the 1D paths and were not rerun.
 
 ### agl's NDSR upscaler network replaced by FSR 1 EASU on the Vulkan replay
 

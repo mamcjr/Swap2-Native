@@ -367,6 +367,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
             }
 
+            resourceManager.UnifyArrayTypes(funcs);   // nxnative: a 1D / 2D handle read as an array by some instructions is one for all
+
             return Generate(
                 funcs,
                 AttributeUsage,

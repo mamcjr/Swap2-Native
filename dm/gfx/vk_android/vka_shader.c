@@ -494,10 +494,12 @@ static void mesh_exact(uint64_t key, uint32_t **w, size_t *nb) {
     if (k == 1 || k % 64 == 0) VLOG("mesh compute forms with every float result NoContraction (DM_VK_MESH_EXACT): %d modules, %lld results so far (%016llx: %d)", k, all, (unsigned long long)key, ns);
     free(*w); *w = o; *nb = on * 4;
 }
-static void mesh_fragment(const dmsh_vk_entry *e, uint32_t *w, size_t *nb) {
+static void mesh_fragment(const dmsh_vk_entry *e, uint32_t **w, size_t *nb) {
     if (!V.mesh && e->stage == DMSH_VK_STAGE_FS && (e->flags & DMSH_VK_F_MESH_PRIM)) {
-        size_t nw = *nb / 4;
-        if (vka_spv_mesh_fragment(w, &nw)) *nb = nw * 4;
+        size_t nw = *nb / 4, on = 0;
+        if (vka_spv_mesh_fragment(*w, &nw)) *nb = nw * 4;
+        uint32_t *o = vka_spv_mesh_primitive_id(*w, *nb / 4, DMSH_VK_MESH_PRIMITIVE_ID_LOCATION, &on);   // (the compute fallback's primitive ID)
+        if (o) { free(*w); *w = o; *nb = on * 4; }
     }
 }
 // The library's raw global memory table searches made to start from the page map after the table (vka_gmpage.h; vka_draw.c gmem_map carries it while
@@ -560,11 +562,16 @@ static void cs_repair(uint64_t key, const dmsh_vk_entry *e, uint32_t **w, size_t
         free(*w); *w = o; *nb = on * 4;
     }
 }
-static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn) {
+static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, int dual) {
     size_t nb = 0; uint32_t *w = spv_override(key, m->variant, &nb);
     if (!w) w = vka_shlib_spirv(L, m, &nb, err, errn);
     if (!w) { *why = err; return VK_NULL_HANDLE; }
-    mesh_fragment(e, w, &nb);
+    if (dual) {   // the dual-source module derived from the base one (vka_shader_module)
+        size_t on = 0; uint32_t *o = vka_spv_dual_source(w, nb / 4, &on, err, errn);
+        free(w); if (!o) { *why = err; return VK_NULL_HANDLE; }
+        w = o; nb = on * 4;
+    }
+    mesh_fragment(e, &w, &nb);
     cs_repair(key, e, &w, &nb);
     int stage = m->variant == DMSH_VK_MOD_MESH_COMPUTE ? DMSH_VK_STAGE_CS : m->variant == DMSH_VK_MOD_MESH_VERTEX ? DMSH_VK_STAGE_VS : e->stage;
     if (e->flags & DMSH_VK_F_SUBGROUP) { single_lane(key, stage, &w, &nb); shuffle_halves(key, stage, &w, &nb); quad_shuffle(key, stage, &w, &nb); }
@@ -602,10 +609,14 @@ VkShaderModule vka_shader_module(vka_shader *s, int variant) {
     mod_note(s);
     if (s->mods[variant]) return s->mods[variant];
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, variant);
+    int dual = 0;   // a dual-source module the library lacks, derived from the base one (vka_shader_dual)
+    if (!m && variant == DMSH_VK_MOD_DUAL && !s->dual_bad && s->e->stage == DMSH_VK_STAGE_FS && s->e->fout_mask == 3) { m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE); dual = 1; }
     if (!m) return VK_NULL_HANDLE;
     const char *why = NULL; char err[256];
-    VkShaderModule mod = spv_module(s->lib, s->e, m, s->key, &why, err, sizeof err);
+    VkShaderModule mod = spv_module(s->lib, s->e, m, s->key, &why, err, sizeof err, dual);
+    if (!mod && dual) { s->dual_bad = 1; VRED("pixel shader %016llx: no dual-source module derived from its base one: %s; the second blend source reads as zero", (unsigned long long)s->key, why); return VK_NULL_HANDLE; }
     if (!mod) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx variant %d: %s", (unsigned long long)s->key, variant, why); return VK_NULL_HANDLE; }
+    if (dual) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("pixel shader %016llx: dual-source module derived from its base one (output 1 at Location 0, Index 1; the library has none)", (unsigned long long)s->key); }
     pthread_mutex_lock(&g_mu);
     if (s->mods[variant]) { pthread_mutex_unlock(&g_mu); vk.vkDestroyShaderModule(V.dev, mod, NULL); return s->mods[variant]; }
     s->mods[variant] = mod;
@@ -651,7 +662,7 @@ int vka_shader_fs_inert(vka_shader *s) {
     if (!w && m) w = vka_shlib_spirv(s->lib, m, &nb, err, sizeof err);
     int r = 0;
     if (w) {
-        mesh_fragment(s->e, w, &nb);
+        mesh_fragment(s->e, &w, &nb);
         if (s->e->flags & DMSH_VK_F_SUBGROUP) single_lane(s->key, s->e->stage, &w, &nb);
         r = vka_spv_fs_inert(w, nb / 4, DMSH_VK_SPEC_ALPHA_FUNC);
         free(w);
@@ -669,7 +680,7 @@ static uint32_t *early_words(vka_shader *s, int variant, size_t *on) {
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, variant);
     char err[256]; size_t nb = 0; uint32_t *w = m ? spv_override(s->key, m->variant, &nb) : NULL, *o = NULL;
     if (!w && m) w = vka_shlib_spirv(s->lib, m, &nb, err, sizeof err);
-    if (w) { mesh_fragment(s->e, w, &nb); gm_page(s->key, &w, &nb); o = vka_spv_early_bounds(w, nb / 4, on); }
+    if (w) { mesh_fragment(s->e, &w, &nb); gm_page(s->key, &w, &nb); o = vka_spv_early_bounds(w, nb / 4, on); }
     free(w); return o;
 }
 int vka_shader_early_ok(vka_shader *s) {
@@ -708,7 +719,7 @@ uint32_t vka_shader_fout_comp(vka_shader *s) {
     char err[256]; size_t nb = 0; uint32_t *w = m ? spv_override(s->key, m->variant, &nb) : NULL;
     if (!w && m) w = vka_shlib_spirv(s->lib, m, &nb, err, sizeof err);
     uint32_t r = VKA_FOUT_COMP_ALL;
-    if (w) { mesh_fragment(s->e, w, &nb); r = vka_fout_comp(w, nb / 4); free(w); }
+    if (w) { mesh_fragment(s->e, &w, &nb); r = vka_fout_comp(w, nb / 4); free(w); }
     if (r != VKA_FOUT_COMP_ALL) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("pixel shader %016llx writes part of its colour outputs (components by location %08x): the other components of those targets are left as they are", (unsigned long long)s->key, r); }
     __atomic_store_n(&s->fout_comp, (uint64_t)r | 1ull << 32, __ATOMIC_RELAXED);
     return r;
@@ -722,7 +733,7 @@ VkShaderModule vka_shader_vin_module(vka_shader *s, uint32_t umask, uint32_t sma
     VkShaderModule mod = VK_NULL_HANDLE; char err[256] = ""; int own = 0;   // own: made here (the base module of the fallback is the shader's, never destroyed)
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
     size_t nb = 0; uint32_t *w = m ? vka_shlib_spirv(s->lib, m, &nb, err, sizeof err) : NULL;
-    if (w) mesh_fragment(s->e, w, &nb);
+    if (w) mesh_fragment(s->e, &w, &nb);
     if (w && (s->e->flags & DMSH_VK_F_SUBGROUP)) single_lane(s->key, s->e->stage >= DMSH_VK_STAGE_TS && !V.mesh ? DMSH_VK_STAGE_CS : s->e->stage, &w, &nb);
     size_t on = 0; uint32_t *o = w ? vka_spv_vin_retype(w, nb / 4, umask, smask, &on, err, sizeof err) : NULL;
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
@@ -749,7 +760,7 @@ VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t sm
     VkShaderModule mod = VK_NULL_HANDLE; char err[256] = ""; int own = 0;
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
     size_t nb = 0; uint32_t *w = m ? vka_shlib_spirv(s->lib, m, &nb, err, sizeof err) : NULL;
-    if (w) mesh_fragment(s->e, w, &nb);
+    if (w) mesh_fragment(s->e, &w, &nb);
     if (w && (s->e->flags & DMSH_VK_F_SUBGROUP)) { single_lane(s->key, s->e->stage >= DMSH_VK_STAGE_TS && !V.mesh ? DMSH_VK_STAGE_CS : s->e->stage, &w, &nb); quad_shuffle(s->key, s->e->stage, &w, &nb); }
     size_t on = 0; uint32_t *o = w ? vka_spv_fout_retype(w, nb / 4, umask, smask, &on, err, sizeof err) : NULL;
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
@@ -767,6 +778,16 @@ VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t sm
     if (v) { *v = (struct vka_vinmod){s->fout, umask, smask, mod}; s->fout = v; }
     pthread_mutex_unlock(&g_mu);
     return mod;
+}
+// A pipeline whose target 0 blends with a SRC1 factor needs output 1 as the second source: the library's MOD_DUAL module (a profile's dual_want.tsv row), else the base
+// module with that output moved to Location 0, Index 1, the same edit (vka_spv_dual_source), for a pixel shader that writes exactly colours 0 and 1. A table row per shader
+// was the only way, and a game without one blended with zero for the second source (FINAL FANTASY VII REBIRTH's fog apply 69a150697bc62cc0: ONE, SRC1_COLOR, the scene
+// multiplied by zero). The module is made at the first ask and kept as the variant's (the idle trim gives it back and the next ask derives it again)
+int vka_shader_dual(vka_shader *s) {
+    if (!s || !V.dual_src) return 0;
+    if (vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_DUAL)) return 1;
+    if (s->dual_bad || s->e->stage != DMSH_VK_STAGE_FS || s->e->fout_mask != 3) return 0;
+    return vka_shader_module(s, DMSH_VK_MOD_DUAL) != VK_NULL_HANDLE;
 }
 int vka_shader_fout_retyped(vka_shader *s, uint32_t umask, uint32_t smask) {
     vka_shader_hold(&s, 1);   // (both handles of one moment: the trim may not give them back between them)
@@ -791,7 +812,7 @@ VkShaderModule vka_shader_img_module(vka_shader *s, const vka_imgrt *rt) {
     int var = vka_shader_cs_variant(s);
     const dmsh_vk_module *m = n ? vka_shlib_module(s->lib, s->e, var) : NULL;
     size_t nb = 0; uint32_t *w = m ? vka_shlib_spirv(s->lib, m, &nb, err, sizeof err) : NULL;
-    if (w) { mesh_fragment(s->e, w, &nb); cs_repair(s->key, s->e, &w, &nb); }
+    if (w) { mesh_fragment(s->e, &w, &nb); cs_repair(s->key, s->e, &w, &nb); }
     if (w && (s->e->flags & DMSH_VK_F_SUBGROUP)) single_lane(s->key, s->e->stage >= DMSH_VK_STAGE_TS && !V.mesh ? DMSH_VK_STAGE_CS : s->e->stage, &w, &nb);
     size_t on = 0; uint32_t *o = w ? vka_spv_img_retype(w, nb / 4, sel, n, &on, err, sizeof err) : NULL;
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
@@ -895,7 +916,7 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
         int emulated = !V.mesh && e->stage >= DMSH_VK_STAGE_TS;
         const dmsh_vk_module *m = why ? NULL : vka_shlib_module(L, e, emulated ? DMSH_VK_MOD_MESH_COMPUTE : DMSH_VK_MOD_BASE);
         if (!why && !m) why = "no base module";
-        if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module(L, e, m, key, &why, err, sizeof err);
+        if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module(L, e, m, key, &why, err, sizeof err, 0);
         if (m && emulated) s->mods[DMSH_VK_MOD_MESH_COMPUTE] = s->mods[DMSH_VK_MOD_BASE];
         if (!why && emulated && e->stage == DMSH_VK_STAGE_MS) {
             VkShaderModule vs = vka_shader_module(s, DMSH_VK_MOD_MESH_VERTEX);

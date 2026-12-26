@@ -378,6 +378,7 @@ NVN(nvnMemoryPoolBuilderSetDevice, void, NVNmemoryPoolBuilder *b, NVNdevice *d) 
 NVN(nvnMemoryPoolBuilderSetStorage, void, NVNmemoryPoolBuilder *b, void *m, size_t n) { ((pool_builder_t *)b)->mem = m; ((pool_builder_t *)b)->size = n; }
 NVN(nvnMemoryPoolBuilderSetFlags, void, NVNmemoryPoolBuilder *b, int f) { ((pool_builder_t *)b)->flags = f; }
 static uint8_t *vpool_reserve(pool_t *o); static void vpool_release(pool_t *o);   // sparse virtual pools, see MapVirtual
+static void vpool_addr_out(const pool_t *o);   // a virtual pool's address is given out before its first mapping (see MapVirtual)
 // Live pools, for threads that read a texture's pool after the game's call returned (the Vulkan replay). A registered texture keeps its pool's pointer, a guest address: the game
 // may finalize the pool and unmap the memory holding the pool object (and the texture's storage) while the texture ID is still registered and not yet written by the replay
 // (Mario Kart World on the phone, m22 / m23: SIGSEGV reading pool_t.vp of an unmapped pool object in nvn_sparse_pool, and earlier in an upload of that texture's storage). So the
@@ -620,6 +621,7 @@ NVN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, 
 NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
     const pool_t *o = (const pool_t *)p; pc_use(o, 'a', 0, 0);
     if (o->mem && !shp_skip(SHK_ADDR, (uint64_t)(uintptr_t)o->mem, o->size)) mtl_pool_need(o->mem, o->size, "the pool's address");   // (a shader-code pool under DM_VK_PLACE_SHADER_POOLS=0: not)
+    vpool_addr_out(o);   // (a virtual pool not mapped yet: the game may keep this address, so the first mapping must not move the pool)
     return (NVNbufferAddress)o->mem;
 }
 
@@ -659,12 +661,23 @@ NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPoo
     return 1;
 }
 NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { dpool_release(&g_tpt, tp); }   // its range is free for a later pool (nvn_dpool.h)
+// DM_NVN_TREG_LOG=<id> or s<serial> (diagnostic): each registration of texture pool slot <id> (any pool), or of the texture with that serial, one line (2000 at most), with the frame, the
+// slot and the texture's serial, storage, format and size, to see whether a game rewrites a slot during a frame or where a texture is registered
+static uint64_t g_frame;   // (defined below with the frame statistics)
+static void treg_log(const char *what, int id, const tex_t *t) {
+    static long want = -2, lines; static int by_serial; if (want == -2) { const char *e = getenv("DM_NVN_TREG_LOG"); by_serial = e && *e == 's'; want = e ? atol(e + by_serial) : -1; }
+    if (want < 0 || (by_serial ? !t || t->serial != (uint64_t)want : id != want) || lines >= 2000) return;
+    lines++; LOG("[nvn] TREG_LOG frame %llu: %s slot %d = texture serial %llu at %p format %#x %ux%u", (unsigned long long)g_frame, what, id, t ? (unsigned long long)t->serial : 0ull, t ? (void *)t->mem : NULL,
+                 t ? (unsigned)t->d.format : 0u, t ? t->d.width : 0u, t ? t->d.height : 0u);
+}
 NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
+    treg_log("texture", id, (const tex_t *)t);
     mtl_reg_tex(dpool_base(&g_tpt, tp) + id, (const tex_t *)t, (const view_t *)v);
 }
 // Image descriptors live in the same pool index space as texture descriptors, and image handles are pool indices (nvnDeviceGetImageHandle; BindImages below), so an image
 // registers into the same table. Hyrule Warriors: Age of Calamity registers the images its compute shaders write in the first battle (earlier games registered only textures)
 NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
+    treg_log("image", id, (const tex_t *)t);
     mtl_reg_image(dpool_base(&g_tpt, tp) + id, (const tex_t *)t, (const view_t *)v);
 }
 NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
@@ -916,6 +929,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     o->has_layout = s->has_layout; memcpy(o->layout, s->layout, 8); o->set_swz = s->set_swz; o->stencil = s->stencil; o->swz = s->swz;
     nvn_tex_layout(&o->d, &o->L);
     o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
+    if (o->mem) vpool_addr_out((const pool_t *)s->pool);   // (the texture keeps this address)
     o->serial = nvn_new_serial(); mtl_tex_init(o);
     if (o->mem) pc_use(o->pool, 't', o->off, o->L.size);
     if (o->mem && shp_use(SHK_TEX, (uint64_t)(uintptr_t)o->mem, o->L.size, NULL, NULL) == 2 && !g_shp_place) mtl_pool_place(o->mem, o->L.size, "a texture in a shader-code pool");   // (Shader-code pools: a texture is a data use; placed, never joined: vka_mem.c mtl_pool_place)
@@ -1450,19 +1464,30 @@ static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload) {
 // while there are usually only 1–2 in practice), and the empty tail took 40–50% of the command bytes per frame; the advanced stats page of the level 88 sorceress recorded 12.5 MB per frame, using up the game's own command memory pool (about 105 segments x 128 KB per frame)
 #define RECN(c, OP, T, ARR, N) ((T *)rec((c), (OP), offsetof(T, ARR) + sizeof(((T *)0)->ARR[0]) * (size_t)(N)))
 // Draws carry the indirect / multi-draw fields (ind onwards) only when they use them: a plain indexed draw record is 0x28 bytes instead of 0x40 (nvn_obj.h draw_rec)
-static void rec_draw(NVNcommandBuffer *c, p_draw d) { shp_bind(SHK_IND, d.ind, 16); shp_bind(SHK_IND, d.mdi_cnt, 4); size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw, ind); memcpy(rec(c, OP_DRAW, n), &d, n); }
+static void rec_draw(NVNcommandBuffer *c, p_draw d) { shp_bind(SHK_IND, d.ind, 16); shp_bind(SHK_IND, d.mdi_cnt, 4); size_t n = d.ind || d.mdi_cnt || d.pad ? sizeof d : offsetof(p_draw, ind); memcpy(rec(c, OP_DRAW, n), &d, n); }
 static void rec_draw_idx(NVNcommandBuffer *c, p_draw_idx d) {
     shp_bind(SHK_IBUF, d.ibuf, d.ind || d.count <= 0 ? 0 : (uint64_t)d.count << (d.itype == 0 ? 0 : d.itype == 1 ? 1 : 2)); shp_bind(SHK_IND, d.ind, 20); shp_bind(SHK_IND, d.mdi_cnt, 4);
     size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw_idx, ind); memcpy(rec(c, OP_DRAW_IDX, n), &d, n); }
 #if defined(__ANDROID__)
 // NVN2 mesh draw: count task workgroups (or mesh workgroups when the program has no task shader) from first, with the bound program's task and mesh shaders. A draw like the
 // others (it opens and joins render passes the same way); the Vulkan replay draws it with vkCmdDrawMeshTasksEXT (vka_draw.c). The signature is the game's calls' (switch2mac
-// hle_nvn.c, MIT: x1 = 0, x2 = workgroups in Mario Kart World). The 3D and multi-draw variants keep the unimplemented stub (a red line when one is called)
+// hle_nvn.c, MIT: x1 = 0, x2 = workgroups in Mario Kart World). The multi-draw variants keep the unimplemented stub (a red line when one is called)
 NVN_NOPROTO(nvnCommandBufferDrawMeshTasks, void, NVNcommandBuffer *c, int first, int count) { rec_draw(c, (p_draw){NVN_PRIM_MESH, first, count, 1, 0, 0}); }
 // Indirect: the {count, first} record at ind (NVIDIA's layout, as VkDrawMeshTasksIndirectCommandNV) is written by the GPU earlier in the frame (the culling compute of Zelda:
 // Ocarina of Time's foliage), so it is recorded as an address; the replay copies count into a {count, 1, 1} Vulkan record on the GPU (vka_draw.c). Signature as the game calls it
 // (x1 = the record's address; ocarina-recomp's DrawMeshTasksIndirect(cmd, addr), GPL: semantics only)
 NVN_NOPROTO(nvnCommandBufferDrawMeshTasksIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) { rec_draw(c, (p_draw){NVN_PRIM_MESH, 0, 0, 1, 0, ind}); }
+// The 3D forms (VK_EXT_mesh_shader's shape; Unreal's RHIDispatchMeshShader(x, y, z) and RHIDispatchIndirectMeshShader(buffer, offset)). Signatures as FINAL FANTASY VII
+// REBIRTH calls them (build 12cca046: main+0x61ab790 / main+0x61ada90 pass w1, w2, w3 = x, y, z; main+0x61ab810 / main+0x103140 pass x1 = the argument buffer's GPU
+// address plus the argument offset, nothing else). The mesh program gets one linear workgroup index (its stage header word) and takes it modulo the first dimension's
+// count, which the driver gives it at c0 + 0x8e0 (vka_bind.h VKA_C0_MESH_GROUPS_X), so the replay draws x * y * z workgroups in one dimension. A program that used the
+// second or third component would read their counts from words not known yet: none of that game's 3,414 mesh programs reads another word of c0. The indirect record
+// is taken as {x, y, z}, three 32-bit words (the layout of VkDrawMeshTasksIndirectCommandEXT and of Unreal's dispatch arguments): its x is what the replay draws
+NVN_NOPROTO(nvnCommandBufferDrawMeshTasks3D, void, NVNcommandBuffer *c, int x, int y, int z) {
+    uint64_t n = x > 0 && y > 0 && z > 0 ? (uint64_t)x * (uint64_t)y * (uint64_t)z : 0;
+    rec_draw(c, (p_draw){NVN_PRIM_MESH, 0, n > INT32_MAX ? INT32_MAX : (int32_t)n, 1, 0, 0, .pad = NVN_MESH_3D, .mdi_max = x > 0 ? (uint32_t)x : 0});
+}
+NVN_NOPROTO(nvnCommandBufferDrawMeshTasks3DIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) { rec_draw(c, (p_draw){NVN_PRIM_MESH, 0, 0, 1, 0, ind, .pad = NVN_MESH_3D}); }
 #endif
 static void copy_view(view_t *dst, uint8_t *has, const NVNtextureView *v) { *has = v != NULL; if (v) *dst = *(const view_t *)v; }
 // Records with textures snapshot the texture objects (0x80 bytes each, after the record struct) and replay reads the snapshots: an NVN command no longer depends on the API object once recorded, and the game may finalize, free or reuse it before submitting.
@@ -2772,7 +2797,7 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
 }
 NVN(nvnBufferFinalize, void, NVNbuffer *buf) { ((buf_t *)buf)->magic = 0; }
 NVN(nvnBufferSetDebugLabel, void, NVNbuffer *buf, const char *s) { (void)buf; (void)s; }
-NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *buf) { if (!shp_skip(SHK_BUFOBJ, (uint64_t)(uintptr_t)(BF(buf)->pool->mem + BF(buf)->off), BF(buf)->size)) mtl_pool_need(BF(buf)->pool->mem + BF(buf)->off, BF(buf)->size, "a buffer's address"); return (NVNbufferAddress)(BF(buf)->pool->mem + BF(buf)->off); }   // (again here: a virtual pool's storage may have moved since the buffer was made)
+NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *buf) { vpool_addr_out((const pool_t *)BF(buf)->pool); if (!shp_skip(SHK_BUFOBJ, (uint64_t)(uintptr_t)(BF(buf)->pool->mem + BF(buf)->off), BF(buf)->size)) mtl_pool_need(BF(buf)->pool->mem + BF(buf)->off, BF(buf)->size, "a buffer's address"); return (NVNbufferAddress)(BF(buf)->pool->mem + BF(buf)->off); }   // (again here: a virtual pool's storage may have moved since the buffer was made)
 // A buffer or pool the CPU has no access to (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) maps to NULL, as in NVN, though the host's storage is CPU memory: EA SPORTS FC 27's Frostbite
 // renderer takes a buffer's GPU address as GetAddress + (its data pointer − Map), with a null data pointer for such a buffer (OpcodeCopySubresource), so a real pointer made the
 // copy's destination address 0 (FATAL buffer copy address is in no memory pool)
@@ -2817,13 +2842,27 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 // sparse. OCTOPATH TRAVELER (Unreal Engine 4) gives each streamed texture a virtual pool of its own (0x20000 to 0x560000 bytes, flags 0x2a1), creates the texture in it, maps its mip
 // tail from a 4 MB physical pool and later the higher mips from other pages of it, after writing their texels there on the CPU: aliased, the texture had no storage (created before any
 // mapping) and the later mappings were refused (`[RED] MapVirtual: non-contiguous mapping`). A pool larger than the application pool is sparse from the start
+// On NVN a pool's GPU address is fixed at Initialize, so the alias is only right while nothing has seen the range's address: a pool whose address was given out before its
+// first mapping (GetBufferAddress, a buffer's address, a texture made in it: vpool_addr_out) keeps its range and is sparse, whatever the first request maps. FINAL FANTASY VII
+// REBIRTH (Unreal Engine 4, NVN2) gives each streamed vertex and index buffer a virtual pool of its own (flags 0x221), reads nvnMemoryPoolGetBufferAddress right after Initialize
+// (main+0x18d2e84), keeps it, and binds address + offset in every draw; it then maps the buffer's 64 KB pages, each a physical pool of its own (main+0x61b7400). A buffer of one
+// page is mapped whole by its first request: aliased, the address the game kept was the range given back (`[RED] index buffer is in no memory pool` on the Mac, `index buffer
+// at ... is not in placed guest RAM: skipped` on Android). Without CPU aliases of a sparse pool's pages (not Apple: vpool_map), only a pool the CPU has no access to is kept so
+// on Android (a CPU-visible one is still moved, as before). Open on Android: a buffer of several pages resolves to one contiguous physical run, but each 64 KB physical pool is
+// placed as a Vulkan segment of its own, so an index range or vertex stream that crosses a page boundary is still skipped or cut there (vka_mem.c vka_gpu_addr_run)
 enum { NVRUN = 1024, VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
 typedef struct { const uint8_t *phys; uint64_t gen; } vpte;
-struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun; struct { uint64_t lo, hi; } run[NVRUN]; vpte **pt; };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB)
+struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun, addr_out; struct { uint64_t lo, hi; } run[NVRUN]; vpte **pt; };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB)
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, under g_vp_mu
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
 static struct vpool *vpool_of(const pool_t *o) { return o->vp; }
+static void vpool_addr_out(const pool_t *o) {   // the address of o's own range leaves the host; only a virtual pool not mapped yet takes note (see above)
+    if (!o || !(o->flags & 0x200) || o->vmode) return;
+    pthread_mutex_lock(&g_vp_mu);
+    if (o->vp && !o->vmode) o->vp->addr_out = 1;
+    pthread_mutex_unlock(&g_vp_mu);
+}
 static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     if (!(o->flags & 0x200)) return NULL;
 #if PLAT_IOS   // 1 GB: Monster Hunter Rise's buffers stay under 0x20100000 through its opening, its textures (32 GB in) are read through the page table, and 4 GB guest + 1 GB stays near the 5 GB proven on a phone
@@ -2918,10 +2957,23 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
 }
 NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappingRequest *rq) {
     pool_t *o = (pool_t *)p; const map_req *r = (const map_req *)rq;
+    {   // DM_NVN_MAP_LOG=<n> (diagnostic): the first n calls one line each (frame, pool, requests, the first request), then every power-of-two call, to see whether a game remaps pages each frame
+        static _Atomic uint64_t ncall; uint64_t k = atomic_fetch_add(&ncall, 1) + 1; static long lg = -1; if (lg < 0) { const char *e = getenv("DM_NVN_MAP_LOG"); lg = e ? atol(e) : 0; }
+        if (lg && (k <= (uint64_t)lg || !(k & (k - 1))) && n > 0)
+            LOG("[nvn] MapVirtual #%llu (frame %llu): pool %p at %p, %d requests; the first maps virtual %#llx+%#llx to %s %p+%#llx", (unsigned long long)k, (unsigned long long)g_frame, (void *)o, (void *)o->mem, n,
+                (unsigned long long)r[0].voff, (unsigned long long)r[0].size, r[0].phys ? "pool" : "nothing", (void *)r[0].phys, (unsigned long long)r[0].poff);
+    }
     pthread_mutex_lock(&g_vp_mu);
     if (o->vp && o->vmode == 0 && n > 0) {   // the first mapping decides (see the sparse pools above)
-        if (r[0].phys && r[0].voff == 0 && r[0].size == o->size) { vpool_drop(o); o->mem = NULL; o->vmode = 1; }
-        else o->vmode = 2;
+        int whole = r[0].phys && r[0].voff == 0 && r[0].size == o->size;
+        int fixed = o->vp->addr_out && (PLAT_APPLE || (o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS));   // its address is out: it cannot move (see above)
+        if (whole && !fixed) { vpool_drop(o); o->mem = NULL; o->vmode = 1; }
+        else {
+            o->vmode = 2;
+            static _Atomic uint64_t nfix; uint64_t k = whole ? atomic_fetch_add(&nfix, 1) + 1 : 0;
+            if (k && (k <= 4 || !(k & (k - 1)))) LOG("[nvn] MapVirtual: virtual pool %p (%#llx bytes) is mapped whole after its address %p was given out: it keeps its range, sparse (%llu such pools so far)",
+                                                    (void *)o, (unsigned long long)o->size, (void *)o->mem, (unsigned long long)k);
+        }
     }
     struct vpool *v = o->vmode == 2 ? vpool_of(o) : NULL; int ok = 1;
     for (int i = 0; v && i < n && ok; i++) ok = vpool_map(v, &r[i]);
@@ -3152,7 +3204,7 @@ NVN_NOPROTO(nvnQueueBuilderSetPrimaryQueue, void, NVNqueueBuilder *b, NVNqueue *
 
 // ---------- Native images ----------
 // A decoded video picture as a texture (nn::gs::NativeImageHandle → nvnNativeImage → nvnTextureInitializeFromNativeImage; Fire Emblem Fortune's Weave's movies, main+0x1900da8, RGBA8). These are not in
-// the proc table: the game imports them by name from the sdk. Upstream's handle comes from nn::codec's pool (hle_codec_video.c, not on this branch: dm_native_image is the weak stub below), which keeps the picture as RGBA in the game's pool memory: a linear texture
+// the proc table: the game imports them by name from the sdk. The handle comes from nn::codec's pool (hle_codec_video.c dm_native_image; the weak stub below is for the graphics unit tests), which keeps the picture as RGBA in the game's pool memory: a linear texture
 // over a memory pool of that memory then reads each new picture with no upload. GameChat's camera pictures come the same way (hle_misc.c dm_chat_camera_image: Mario Kart World 1.8.0 makes
 // textures of its camera storage at boot and aborts if one fails; with no camera they stay black)
 __attribute__((weak)) int dm_chat_camera_image(uint32_t handle, uint8_t **mem, uint64_t *size, uint32_t *w, uint32_t *h, uint32_t *stride) { (void)handle; (void)mem; (void)size; (void)w; (void)h; (void)stride; return 0; }   // hle_misc.c
@@ -3404,6 +3456,25 @@ uint64_t nvn_sparse_run(uint64_t a, uint64_t n, uint64_t *physical) {
     pthread_mutex_unlock(&g_vp_mu);
     return run;
 }
+// Bytes from a (at most n) that are in a virtual pool and map no physical page: a hole, which a GPU read sees as zeros (NVN sparse pools; nvn_sparse_copy fills them
+// the same way). 0 = a is a mapped page, or no virtual pool holds it
+uint64_t nvn_sparse_hole(uint64_t a, uint64_t n) {
+    pthread_mutex_lock(&g_vp_mu);
+    struct vpool *v = vpool_at(NULL, a);
+    uint64_t hole = 0;
+    if (v) {
+        uint64_t offset = a - (uint64_t)(uintptr_t)v->base, limit = v->size - offset;
+        if (n > limit) n = limit;
+        while (hole < n) {
+            const vpte *entry = vpt_get(v, offset + hole);
+            if (entry && entry->phys) break;
+            uint64_t bytes = 0x1000 - ((offset + hole) & 0xfff);
+            hole += bytes < n - hole ? bytes : n - hole;
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return hole;
+}
 uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); uint64_t miss = 0;
     if (!v) { pthread_mutex_unlock(&g_vp_mu); memset(dst, 0, n); return n; }
@@ -3445,6 +3516,58 @@ static int run_any(const uint8_t *p, uint64_t n, uint64_t unused) { (void)p; (vo
 int nvn_sparse_any(const void *pool, uint64_t a, uint64_t n) {   // some page of [a, a+n) has memory behind it (leaves never mapped are skipped 2 MB at a time)
     pthread_mutex_lock(&g_vp_mu); int in = vpool_at(pool, a) != NULL; pthread_mutex_unlock(&g_vp_mu);
     return in && vpt_walk(pool, a, n, ~0ull, run_any, 0);
+}
+// A sparse pool's page table for the Android frame capture (vka_capture.c) and its replay (vka_replay.c), which links this file: the capture writes it as runs of consecutive
+// physical pages (fn on each: offset in the pool, bytes, host address of the first page; nonzero stops), the replay gives its pool object (at the live run's address) the same table.
+// → 1 a sparse pool (walked), 0 not one, -1 stopped by fn
+int nvn_sparse_each(const void *pool, int (*fn)(void *ctx, uint64_t voff, uint64_t len, const uint8_t *phys), void *ctx) {
+    const pool_t *o = (const pool_t *)pool; int r = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    struct vpool *v = o ? o->vp : NULL;
+    if (v) {
+        uint64_t rs = 0; const uint8_t *ps = NULL, *pe = NULL;
+        for (uint64_t at = 0; at < v->size && !r; at += 0x1000) {
+            const vpte *e = vpt_get(v, at);
+            if (e && e->phys && ps && e->phys == pe && at == rs + (uint64_t)(pe - ps)) { pe += 0x1000; continue; }
+            if (ps) { r = fn(ctx, rs, (uint64_t)(pe - ps), ps); ps = NULL; }
+            if (!e) { at |= (2u << 20) - 1; at -= 0xFFF; continue; }   // a leaf never mapped: skip its 2 MB
+            if (e->phys) { rs = at; ps = e->phys; pe = ps + 0x1000; }
+        }
+        if (!r && ps) r = fn(ctx, rs, (uint64_t)(pe - ps), ps);
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return !v ? 0 : r ? -1 : 1;
+}
+int nvn_sparse_addr(uint64_t a) { pthread_mutex_lock(&g_vp_mu); int in = vpool_at(NULL, a) != NULL; pthread_mutex_unlock(&g_vp_mu); return in; }   // a is in a sparse pool's range
+// The replay's pool object of a captured sparse pool: o->mem is the live run's address, which the replay reserves too when it is free there (so no region the replay maps lands in it);
+// its pages are then mapped by nvn_sparse_restore_map. The replay never finalizes its pools (vpool_drop would give the range back)
+int nvn_sparse_restore(void *pool) {
+    pool_t *o = (pool_t *)pool; if (!o || !o->mem || !o->size) return 0;
+    if (o->vp) return 1;
+    uint64_t len = o->size < (64ull << 30) ? o->size : 64ull << 30;
+    len = (len + (uint64_t)getpagesize() - 1) & ~((uint64_t)getpagesize() - 1);
+#ifdef MAP_FIXED_NOREPLACE
+    void *a = mmap(o->mem, len, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (a != MAP_FAILED && a != (void *)o->mem) munmap(a, len);
+    if (a != (void *)o->mem) LOG("[nvn] replayed sparse pool %p+%#llx: its range is not free here (not reserved; only its page table is used)", (void *)o->mem, (unsigned long long)len);
+#endif
+    struct vpool *v = calloc(1, sizeof *v);
+    if (!v || !(v->pt = calloc((o->size + (2u << 20) - 1) >> 21, sizeof *v->pt))) die("sparse pool allocation failed");
+    v->pool = o; v->base = o->mem; v->len = len; v->size = o->size;
+    pthread_mutex_lock(&g_vp_mu);
+    if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse pool table allocation failed");
+    int at = g_nvp; while (at > 0 && g_vp[at - 1]->base > v->base) at--;
+    memmove(&g_vp[at + 1], &g_vp[at], (size_t)(g_nvp - at) * sizeof *g_vp); g_vp[at] = v; g_nvp++; o->vp = v; o->vmode = 2;   // NOLINT(clang-analyzer-security.ArrayBound): as in vpool_reserve
+    pthread_mutex_unlock(&g_vp_mu);
+    return 1;
+}
+int nvn_sparse_restore_map(void *pool, uint64_t voff, uint64_t len, const void *phys) {
+    pool_t *o = (pool_t *)pool; int ok = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    struct vpool *v = o ? o->vp : NULL;
+    if (v && !((voff | len) & 0xFFF) && voff + len <= v->size && voff + len >= voff) { vpt_set(v, voff, len, (const uint8_t *)phys); ok = 1; }
+    pthread_mutex_unlock(&g_vp_mu);
+    return ok;
 }
 NVN(nvnCommandBufferDrawElementsIndirect, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, NVNbufferAddress ib, NVNbufferAddress ind) {
     rec_draw_idx(c, (p_draw_idx){pr, it, 0, 0, 0, 1, ib, ind});

@@ -875,21 +875,32 @@ static int mesh_emulate(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_s
     VkDescriptorBufferInfo source;
     if (dw->ind) {
         VkBuffer buffer; VkDeviceSize offset;
-        if (!vka_addr(dw->ind, 8, &buffer, &offset, NULL) || (offset & 3)) return 0;
+        // A 3D record ({x, y, z}: nvnCommandBufferDrawMeshTasks3DIndirect, p_draw.pad) is never bound where it is: the controller reads {count, first}, so its x is
+        // copied beside a first of 0 (bound as it is, its y would be taken as the first workgroup and every index shifted by it)
+        const int three = dw->pad != 0;
+        if (!vka_addr(dw->ind, three ? 12 : 8, &buffer, &offset, NULL) || (offset & 3)) return 0;
         // Storage-buffer offsets must also respect the device alignment. Preserve the
         // guest record with a GPU copy into aligned scratch rather than reading it early.
         // DM_VK_MESH_IND_DIRECT (live, default 1): a record at an offset the storage-buffer alignment allows is bound where it is, so the controller reads it at the same
         // point of the command stream the copy did, without the copy and its second full barrier (37 indirect draws a frame in Ocarina of Time's Kokiri Forest, each with
         // a pass end, two full barriers and a copy: the plan of 2026-11-15, "pass ends by site"). The full barrier before stays: whatever wrote the record (a dispatch, a
         // draw's store) is done before the controller reads it. 0 = always the copy, as before
-        static _Atomic uint64_t n_direct, n_copied; int direct = (offset % V.sb_align) == 0 && VKA_ENV("DM_VK_MESH_IND_DIRECT", 1);
+        static _Atomic uint64_t n_direct, n_copied; int direct = !three && (offset % V.sb_align) == 0 && VKA_ENV("DM_VK_MESH_IND_DIRECT", 1);
         uint64_t nd = direct ? atomic_fetch_add(&n_direct, 1) + 1 : atomic_load(&n_direct), nc = direct ? atomic_load(&n_copied) : atomic_fetch_add(&n_copied, 1) + 1;
         if (nd + nc == 64 || nd + nc == 65536) VLOG("task/mesh fallback indirect records: %llu bound where they are (aligned), %llu copied (DM_VK_MESH_IND_DIRECT)", (unsigned long long)nd, (unsigned long long)nc);
         vka_rp_end(); vka_barrier(g_cb);
         if (direct) source = (VkDescriptorBufferInfo){buffer, offset, 8};
         else {
             vka_span src; if (!vka_scratch(8, V.sb_align, &src)) return 0;
-            VkBufferCopy cp = {offset, src.off, 8}; vk.vkCmdCopyBuffer(g_cb, buffer, src.buf, 1, &cp); vka_barrier(g_cb);
+            memset(src.ptr, 0, 8);
+            if (three) {
+                uint32_t xyz[3]; static _Atomic int nl3, nyz;
+                if (cpu_read(dw->ind, xyz, sizeof xyz)) {
+                    if (atomic_fetch_add(&nl3, 1) < 4) VLOG("task/mesh fallback: indirect 3D record at %#llx as the CPU sees it now (an earlier GPU write): %u x %u x %u workgroups", (unsigned long long)dw->ind, xyz[0], xyz[1], xyz[2]);
+                    if (xyz[0] && (xyz[1] != 1 || xyz[2] != 1) && atomic_fetch_add(&nyz, 1) < 4) VRED("task/mesh fallback: indirect 3D mesh draw of %u x %u x %u workgroups (the CPU's view of the record at %#llx): only the first dimension is drawn (open)", xyz[0], xyz[1], xyz[2], (unsigned long long)dw->ind);
+                }
+            }
+            VkBufferCopy cp = {offset, src.off, three ? 4 : 8}; vk.vkCmdCopyBuffer(g_cb, buffer, src.buf, 1, &cp); vka_barrier(g_cb);
             source = (VkDescriptorBufferInfo){src.buf, src.off, 8};
         }
     } else {

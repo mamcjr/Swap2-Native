@@ -5,6 +5,7 @@
 // Per-primitive fragment values duplicated by the mesh fallback's pulling vertex stage:
 // PerPrimitiveEXT becomes Flat and the mesh extension/capability are removed in place.
 int vka_spv_mesh_fragment(uint32_t *w, size_t *nw);
+uint32_t *vka_spv_mesh_primitive_id(const uint32_t *w, size_t nw, uint32_t location, size_t *on);
 uint32_t *vka_spv_nan_preserve(const uint32_t *w, size_t nw, size_t *out_nw);   // SignedZeroInfNanPreserve 32 on each entry point; NULL = unchanged (vka_dev.c host_csm)
 // The vertex module w (nw words) with the vec4 float Input variables at the locations of umask retyped as uvec4 and those of smask as ivec4, every load of them bit-cast back
 // to float: the shader then sees the integer register bits Maxwell's fetch gives an integer format. A malloc'd copy (*out_nw words), or NULL with the reason in err
@@ -21,6 +22,10 @@ uint32_t *vka_spv_gs_fill(const uint32_t *w, size_t nw, size_t *out_nw, char *er
 // A pixel shader's float colour outputs at the locations of umask / smask as unsigned / signed integers of their bits (each store bit-cast), for integer attachments: malloc'd
 // (*out_nw words), NULL with the reason in err (vka_spvpatch.c)
 uint32_t *vka_spv_fout_retype(const uint32_t *w, size_t nw, uint32_t umask, uint32_t smask, size_t *out_nw, char *err, size_t errn);
+// A pixel shader writing exactly colours 0 and 1 with its output 1 moved to Location 0, Index 1: the second source of dual-source blending (NVN's SRC1 factors read output 1;
+// Vulkan reads only Location 0 Index 1). The same edit as vk_android_spv.py dual_source, for a library built without the profile's dual_want.tsv row: malloc'd (*out_nw words),
+// NULL with the reason in err (vka_spvpatch.c)
+uint32_t *vka_spv_dual_source(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn);
 // An image to retype (vka_spv_img_retype): the variable at descriptor set / binding, its class (1 unsigned, 2 signed integer) and, for a storage image, the SPIR-V Image
 // Format to declare (0: keep Unknown; else one of that class: Rgba32i 21 ... R8i 29, Rgba32ui 30 ... R8ui 39). A sampled image takes 0 (it keeps Unknown)
 typedef struct { uint32_t set, binding; uint8_t cls, fmt; } vka_spv_imgsel;
