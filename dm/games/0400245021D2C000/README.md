@@ -107,7 +107,7 @@ Tested on the POCO F7 Ultra (Adreno 830, Swap2-Turnip r41) on 2026-12-22, from t
 - More than 16 vertex attributes: every bind refused.
 - Images and buffer textures with their handle in a uniform buffer: compute passes skipped.
 - A guarded load whose destination is its address: the scene's instance data read at index 0.
-- Texture and sampler words in either order: the G-buffer bound as dummies, a black picture.
+- [Texture and sampler words in either order](../../../docs/reference/shaders.md#texture-and-sampler-words-in-either-order): the G-buffer bound as dummies, a black picture (upstream's finding on the Mac; the Android host reads pairs in either order since 2026-12-22, found again on FINAL FANTASY VII REBIRTH, and this game was not run again after it).
 - Buffer textures behind handles in uniform buffers, and rows of finalized descriptors: flat-coloured objects, and a new Metal texture per bind.
 - A deferred write under a false guard: the white-out from bloom.
 - Ampere forms with a handle in a register, and SURED's other operations.

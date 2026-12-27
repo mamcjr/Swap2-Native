@@ -380,14 +380,20 @@ for _k, _f in FACTS.items():
     _s = set()
     if -1 in _l[3:]:
         _e = _l.index(-2, _l.index(-1, 3)) if -2 in _l[_l.index(-1, 3):] else len(_l)
-        _s = {(c - 4) // 4 for c in _l[_l.index(-1, 3) + 1:_e] if c >= 4}
+        _s = {(c - 4) // 4 for c in _l[_l.index(-1, 3) + 1:_e] if 4 <= c < 132}   # 133 the primitive ID: a built-in, no location
     for _p in _f.get('pair', ()): MESH_PRIM[_p] |= _s; _prim_of[_p][_k] = _s
 for _p, _m in _prim_of.items():   # every mesh program drawn with one pixel shader must write the same inputs per primitive, or one of them mismatches its decorations
     if len({frozenset(s) for s in _m.values()}) > 1: print(f'[RED] pixel shader {_p}: its mesh programs write different inputs per primitive ' + ', '.join(f'{k} {sorted(s)}' for k, s in sorted(_m.items())), flush=True)
+# pixel shaders drawn with mesh programs that write the primitive ID (code 133): F_MESH_PRIM, so the compute fallback's fragment rewrite reads it from the location the
+# pulling vertex stage writes it to (DMSH_VK_MESH_PRIMITIVE_ID_LOCATION); not one also drawn with vertex shaders, whose PrimitiveId is the hardware's
+MESH_PRIM_ID = {_p for _k, _f in FACTS.items() if 133 in (_f.get('mesh') or [])[3:] for _p in _f.get('pair', ())}
 MESH_PRIM = collections.defaultdict(set, {p: s for p, s in MESH_PRIM.items() if s})
 for _p in [p for p in MESH_PRIM if VS_OF.get(p)]:
     print(f'[RED] pixel shader {_p} is drawn with mesh programs (per-primitive inputs {sorted(MESH_PRIM[_p])}) and with vertex shaders {sorted(VS_OF[_p])[:3]}: its inputs are left per vertex', flush=True)
     del MESH_PRIM[_p]
+for _p in sorted(p for p in MESH_PRIM_ID if VS_OF.get(p)):
+    print(f'[RED] pixel shader {_p} is drawn with mesh programs that write the primitive ID and with vertex shaders {sorted(VS_OF[_p])[:3]}: the compute fallback gives it the hardware primitive ID', flush=True)
+    MESH_PRIM_ID.discard(_p)
 KIND = {abi.KIND_CBUF: 'CBUF', abi.KIND_C1: 'C1', abi.KIND_DRVCB: 'DRVCB', abi.KIND_SUPPORT: 'SUPPORT', abi.KIND_SBUF: 'SBUF', abi.KIND_SBUF_UBO: 'SBUF_UBO', abi.KIND_UBO_PTR: 'UBO_PTR',
         abi.KIND_TEX: 'TEX', abi.KIND_TBUF: 'TBUF', abi.KIND_IMG: 'IMG', abi.KIND_SAMP: 'SAMP', abi.KIND_SAMP_TEX: 'SAMP_TEX', abi.KIND_SAMP_ID: 'SAMP_ID', abi.KIND_TEX_UBO: 'TEX_UBO',
         abi.KIND_SAMP_UBO: 'SAMP_UBO', abi.KIND_TEX_C2A: 'TEX_C2A', abi.KIND_SAMP_C2A: 'SAMP_C2A', abi.KIND_TEX_POOL: 'TEX_POOL', abi.KIND_SAMP_POOL: 'SAMP_POOL',
@@ -676,7 +682,8 @@ def finish(key, w, job, c1):
     if gl: fa['flags'] |= VK['F_GL_DEPTH']
     if alpha: fa['flags'] |= VK['F_ALPHA_TEST']
     if vcull: fa['flags'] |= VK['F_VIEWPORT_CULL']
-    if prim or (stage == 'ms' and (res.get('mesh') or {}).get('primitive_locations')): fa['flags'] |= VK['F_MESH_PRIM']
+    if prim or (stage == 'ps' and key in MESH_PRIM_ID) or (stage == 'ms' and ((res.get('mesh') or {}).get('primitive_locations') or 133 in (FACTS.get(key, {}).get('mesh') or [])[3:])):
+        fa['flags'] |= VK['F_MESH_PRIM']   # (a mesh program that writes the primitive ID too: vka_draw.c skips a pixel shader with the flag drawn with a mesh entry without it)
     fa['uint_mask'] = uint_mask; fa['variants'] = [v for v, _ in mods]
     name, k = loc[key]
     shared = (job.get('shared') or 0) + (defer['bytes'] if defer else 0)   # (the plane copy: workgroup memory the compute fallback takes too)

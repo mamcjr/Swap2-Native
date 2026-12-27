@@ -1127,7 +1127,7 @@ static void img_retype_of(vka_shader *cs, const vka_res *r, int n, vka_imgrt *rt
     // Each binding's choice (class 0: a float texture there); dead: its elements disagree; istb: a texel buffer. The float ones are candidates too (an array's elements may
     // disagree), so the list is longer than VKA_IMGRT_MAX, the bindings a module is rewritten for: with 8 places for all, the integer textures after a shader's eighth image
     // stayed unbound (Yoshi and the Mysterious Book, 2026-12-01: Unreal's compute fb6ab8fe753be1bc binding 12, R16UI; 27824f8438b44d02 binding 10, R32UI)
-    enum { NCAND = 64 };
+    enum { NCAND = DMSH_VK_STAGE_BINDINGS };
     uint32_t cand[NCAND]; uint8_t dead[NCAND] = {0}, istb[NCAND] = {0}; int k = 0;
     for (int i = 0; i < n; i++) {
         int smp = r[i].desc == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || r[i].desc == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -1186,8 +1186,12 @@ static VkFormat tbuf_class_twin(VkFormat f, uint32_t texel, int want) {
 // Book: d01424c4d947d512, cfbe5846dcc91303, 8e3c96072f4eb41f, its exposure and post passes). DM_VK_TBUF_IMG_ANY (live, default 2): 0 flagged ones only; 2 also a dispatch's unflagged ones; 1 a draw's
 // too (its materials' buffer tables and vertex streams: 739849c5ccbc92d3, 89d604529d86001f), each copied once a frame between full barriers: Yoshi's scene after the story
 // movie went from 42 to 26 fps and stayed black (2026-12-01). vka_tex_id_is_buffer keeps a draw's other textures from the lookup
+// The stages whose unflagged buffer textures take the copy under DM_VK_TBUF_IMG_ANY=2: compute, and task and mesh programs, which read their tables (Unreal's GPU scene,
+// meshlet data) as a compute does and are drawn far less often than materials. FINAL FANTASY VII REBIRTH's mesh program edb840f7384dd61e reads two of them (1,024 and
+// 3,145,728 texels, the latter its scene's) by a handle in a uniform buffer: unbound, its meshes read zeros
+static int tbuf_stage_cs(int st) { return st == 5 || st == 6 || st == 7; }
 static VkFormat tbuf_img_fmt(const vka_res *r, uint8_t dim, int cs) {
-    if (!(r->flags & DMSH_VK_BF_FETCH1D)) { int any; if (!vka_tex_id_is_buffer(r->tid) || !(any = VKA_ENV("DM_VK_TBUF_IMG_ANY", 2)) || (any == 2 && !cs)) return VK_FORMAT_UNDEFINED; }
+    if (!(r->flags & DMSH_VK_BF_FETCH1D)) { int any; if (!vka_tex_id_is_buffer(r->tid) || !(any = VKA_ENV("DM_VK_TBUF_IMG_ANY", 2)) || (any == 2 && !cs)) return VK_FORMAT_UNDEFINED; }   // cs: a dispatch, or a task / mesh stage (tbuf_stage_cs)
     if (r->what != VKA_R_TEX || !r->tid || (r->desc != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && r->desc != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) || !vka_tbuf_img_on()) return VK_FORMAT_UNDEFINED;
     uint64_t a, n; VkFormat f; uint32_t tx;
     return vka_tex_id_buffer(r->tid, &a, &n, &f, &tx) ? tbuf_class_twin(f, tx, tbuf_want(dim)) : VK_FORMAT_UNDEFINED;
@@ -1376,7 +1380,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             uint8_t dim = st == 5 ? rt_dim(r[i].binding, r[i].dim) : r[i].dim;   // (an image retyped for its integer texture: img_retype_of)
             if (r[i].desc != VK_DESCRIPTOR_TYPE_SAMPLER) {
                 int tid = r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG ? r[i].tid : 0;
-                VkFormat tbf = tid ? tbuf_img_fmt(&r[i], dim, st == 5) : VK_FORMAT_UNDEFINED;   // a buffer texture there: vka_tbuf.c's copy, made before the pass (tbuf_imgs)
+                VkFormat tbf = tid ? tbuf_img_fmt(&r[i], dim, tbuf_stage_cs(st)) : VK_FORMAT_UNDEFINED;   // a buffer texture there: vka_tbuf.c's copy, made before the pass (tbuf_imgs)
                 if (tbf) v = vka_tbuf_img_view(tid, dim, tbf);
                 else if (tid) v = vka_tex_id_view_samp_rec(tid, storage ? 0 : r[i].sid, g_cb, dim, wbf_view_of_binding(storage, r[i].flags, DMSH_VK_BF_RW) | (storage && (r[i].flags & DMSH_VK_BF_ATOMIC) ? VKA_VIEW_ATOMIC : 0), &lay, &nearest);   // (a shader image only read: not a GPU write)
                 // A 2D texture in a 3D or cube slot: what the game leaves bound where a shader's branch does not sample (DKB's materials keep a 1x1 2D texture in their volume slot 12).
@@ -1544,7 +1548,7 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
 static int tbuf_imgs(int st, int dry) {
     const vka_res *r = g_wk.r[st]; int any = 0;
     for (int i = 0; i < g_wk.n[st]; i++) {
-        uint8_t dim = st == 5 ? rt_dim(r[i].binding, r[i].dim) : r[i].dim; VkFormat f = tbuf_img_fmt(&r[i], dim, st == 5);
+        uint8_t dim = st == 5 ? rt_dim(r[i].binding, r[i].dim) : r[i].dim; VkFormat f = tbuf_img_fmt(&r[i], dim, tbuf_stage_cs(st));
         if (!f || !vka_tbuf_img_pending(r[i].tid, dim, f)) continue;
         any = 1; if (dry) return 1;
         vka_tbuf_img_refresh(r[i].tid, dim, f, g_cb);
@@ -1802,7 +1806,7 @@ static int mesh_count_ready(void) {   // the record's pipeline, made at the firs
     st = 1; return 1;
 }
 enum { MDX_MAX = 1024 };
-static struct { uint64_t ind; vka_span s; } g_mdx[MDX_MAX];
+static struct { uint64_t ind; vka_span s; } g_mdx[MDX_MAX];   // (a 3D record and a {count, first} one convert alike: their first word is the count)
 static int g_mdx_n;
 static uint64_t g_mdx_batches, g_mdx_copies;
 void vka_mdx_inval(void) { g_mdx_n = 0; }
@@ -1810,12 +1814,20 @@ int vka_mdx_has(uint64_t ind) {
     for (int i = 0; i < g_mdx_n; i++) if (g_mdx[i].ind == ind) return 1;
     return 0;
 }
-static int mesh_ind_one(uint64_t ind, uint32_t maxg, vka_span *out, int gpu) {
+// three: nvnCommandBufferDrawMeshTasks3DIndirect's {x, y, z} record (12 bytes) instead of {count, first}. x is drawn as the count; y and z are only looked at
+static int mesh_ind_one(uint64_t ind, int three, uint32_t maxg, vka_span *out, int gpu) {
     VkBuffer b; VkDeviceSize o, al = V.sb_align > 16 ? V.sb_align : 16;   // (the span is bound as a storage buffer: its offset at the storage alignment)
-    if (!vka_addr(ind, 8, &b, &o, NULL) || (o & 3) || !vka_scratch(12, al, out)) return 0;
+    if (!vka_addr(ind, three ? 12 : 8, &b, &o, NULL) || (o & 3) || !vka_scratch(12, al, out)) return 0;
     static const uint32_t init[3] = {0, 1, 1}; memcpy(out->ptr, init, sizeof init);
-    uint32_t cf[2];
-    if (cpu_read(ind, cf, sizeof cf)) {
+    uint32_t cf[2], xyz[3];
+    if (three) {
+        if (cpu_read(ind, xyz, sizeof xyz)) {
+            static _Atomic int nl3, nyz, nm3;
+            if (atomic_fetch_add(&nl3, 1) < 4) VLOG("indirect 3D mesh draw: record at %#llx as the CPU sees it now (an earlier GPU write): %u x %u x %u workgroups", (unsigned long long)ind, xyz[0], xyz[1], xyz[2]);
+            if (xyz[0] && (xyz[1] != 1 || xyz[2] != 1) && atomic_fetch_add(&nyz, 1) < 4) VRED("indirect 3D mesh draw of %u x %u x %u workgroups (the CPU's view of the record at %#llx): only the first dimension is drawn (open)", xyz[0], xyz[1], xyz[2], (unsigned long long)ind);
+            if (xyz[0] > maxg && atomic_fetch_add(&nm3, 1) < 4) VRED("indirect 3D mesh draw of %u workgroups (the CPU's view of the record at %#llx): more than the device's %u in one dimension", xyz[0], (unsigned long long)ind, maxg);
+        }
+    } else if (cpu_read(ind, cf, sizeof cf)) {
         static _Atomic int nl, nf, nm;
         if (atomic_fetch_add(&nl, 1) < 4) VLOG("indirect mesh draw: record at %#llx as the CPU sees it now (an earlier GPU write): count %u first %u", (unsigned long long)ind, cf[0], cf[1]);
         if (cf[1] && atomic_fetch_add(&nf, 1) < 4) VRED("indirect mesh draw with first workgroup %u (count %u; the CPU's view of the record at %#llx): drawn from 0 (the translated task / mesh shaders read their workgroup index with no base; open)", cf[1], cf[0], (unsigned long long)ind);
@@ -1834,7 +1846,7 @@ static int mesh_ind_one(uint64_t ind, uint32_t maxg, vka_span *out, int gpu) {
     } else { VkBufferCopy c = {o, out->off, 4}; vk.vkCmdCopyBuffer(g_cb, b, out->buf, 1, &c); }
     return 1;
 }
-void vka_mdx_batch(const uint64_t *inds, int n) {
+void vka_mdx_batch(const uint64_t *inds, const uint8_t *three, int n) {
     if (!g_cb || !draws_on() || !statics() || !n) return;
     if (g_mdx_n + n > MDX_MAX) { VRED_ONCE("indirect mesh draws: more than %d records between two writes: the rest converted one by one", MDX_MAX); return; }
     if (R.on) vka_rp_end();
@@ -1843,7 +1855,7 @@ void vka_mdx_batch(const uint64_t *inds, int n) {
     if (gpu) vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_mc_pipe);
     for (int k = 0; k < n; k++) {
         vka_span s;
-        if (!mesh_ind_one(inds[k], maxg, &s, gpu)) continue;
+        if (!mesh_ind_one(inds[k], three[k], maxg, &s, gpu)) continue;
         g_mdx[g_mdx_n].ind = inds[k]; g_mdx[g_mdx_n++].s = s; g_mdx_copies++; any = 1;
     }
     if (gpu) g_pd[1].n = 0;   // (the count compute pushed its own set 0: the draws' last compute push is gone, push_same "PUSH_DELTA")
@@ -1855,13 +1867,13 @@ void vka_mdx_batch(const uint64_t *inds, int n) {
                  (unsigned long long)g_mdx_copies, (unsigned long long)g_mdx_batches);
     }
 }
-static int mesh_ind_args(uint64_t ind, uint32_t maxg, vka_span *out) {
+static int mesh_ind_args(uint64_t ind, int three, uint32_t maxg, vka_span *out) {
     for (int i = 0; i < g_mdx_n; i++) if (g_mdx[i].ind == ind) { *out = g_mdx[i].s; return 1; }
     static uint64_t n, nsplit; n++;
     if (R.on) { nsplit++; vka_rp_end(); }
     int gpu = mesh_count_ready();
     if (gpu) vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_mc_pipe);
-    int ok = mesh_ind_one(ind, maxg, out, gpu);
+    int ok = mesh_ind_one(ind, three, maxg, out, gpu);
     if (gpu) g_pd[1].n = 0;   // (the count compute pushed its own set 0: the draws' last compute push is gone, push_same "PUSH_DELTA")
     if (!ok) return 0;
     if (g_mdx_n < MDX_MAX) { g_mdx[g_mdx_n].ind = ind; g_mdx[g_mdx_n++].s = *out; }
@@ -1972,6 +1984,8 @@ static void draw_log(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
     if (!sh) { VLOG("draw %llu: %s 0: nothing recorded (DM_VK_ZERO_DRAW)", k, dw ? "count" : "indexed"); return; }
     char t[400]; size_t o = 0; t[0] = 0;
     for (int i = 0; i < R.nci && o < sizeof t; i++) o += (size_t)snprintf(t + o, sizeof t - o, "%s%llu %ux%u lv %u", i ? ", " : "", (unsigned long long)R.cim[i]->serial, R.cim[i]->w, R.cim[i]->h, R.clv[i]);
+    if (lg > 0 && k == 0) VLOG("draw log: colour targets as serial, size and level; DM_VK_DRAW_LOG_MEM=1 adds each target's storage and NVN format");
+    if (VKA_ENV("DM_VK_DRAW_LOG_MEM", 0)) for (int i = 0; i < R.nci && o < sizeof t; i++) o += (size_t)snprintf(t + o, sizeof t - o, "%s%llu at %p format %#x", i ? "; " : " | ", (unsigned long long)R.cim[i]->serial, (const void *)R.cim[i]->mem, (unsigned)R.cim[i]->d.format);
     const blend_st *b = &d->blend[0];
     VLOG("draw %llu: vs %016llx fs %016llx %s %d (prim %d) into [%s]; viewport %.1f,%.1f %.1fx%.1f depth %.2f-%.2f, scissor %d,%d %ux%u, cull %u, depth test %u write %u, stencil test %u, rasterizer discard %d; "
          "channel mask %#x, blend enable %#x src %d/%d dst %d/%d eq %d/%d",
@@ -2088,6 +2102,13 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
         static _Atomic int reported; if (!atomic_exchange(&reported, 1)) VLOG("indirect-count: native GPU count, max %u stride %u", mdi_max, mdi_stride);
     }
     d->b.base_instance = (uint32_t)(dw ? dw->base_instance : di->base_instance);
+    // A 3D mesh draw's first-dimension count, which its mesh program divides the workgroup index by (vka_bind.h VKA_C0_MESH_GROUPS_X). An indirect one's is in GPU
+    // memory: 0xffffffff leaves the index as it is, which is exact while the record's y and z are 1 (the draw is x workgroups then; mesh_ind_one and vka_mesh.inc
+    // report a record the CPU sees with another y or z). Open: the record's x copied into the segment by the GPU, as an indirect dispatch's counts are (vka_dispatch).
+    // The compute fallback's own pulling draws (g_mesh_pull, one a batch) leave it: the next batch's mesh compute reads the same word
+    if (!g_mesh_pull) d->b.mesh_x = dw && dw->prim == NVN_PRIM_MESH && dw->pad ? (dw->ind ? 0xffffffffu : dw->mdi_max) : 0;
+    if (!g_mesh_pull && d->b.mesh_x && !dw->ind && (uint32_t)dw->count != dw->mdi_max)
+        VRED_ONCE("3D mesh draw of %d workgroups with %u in its first dimension (more than one in the second or third): drawn as %d workgroups in one dimension; a mesh program that reads the second or third component of its workgroup ID gets words that are not known (open)", dw->count, dw->mdi_max, dw->count);
     // A direct draw of zero vertices, indices or mesh workgroups records nothing: it runs no invocations, writes no attachment and adds no occlusion sample (no query
     // begins for it, and an empty query segment reports 0 plus the lost count, the same; with the ring full it no longer counts as one lost sample). The stream is then
     // the guest's without the draw: a clear still pending on its targets goes out through pc_flush at the next pass boundary or non-state op. It sits before the mesh
@@ -2221,7 +2242,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
         vka_nan_inputs(g_cb, ims, bs, ts, m);
     }
     vka_span mi = {0};   // an indirect mesh draw's Vulkan record, made outside the pass (mesh_ind_args)
-    if (mesh && dw->ind && !mesh_ind_args(dw->ind, sh[6] ? V.task_groups : V.mesh_groups, &mi))
+    if (mesh && dw->ind && !mesh_ind_args(dw->ind, dw->pad != 0, sh[6] ? V.task_groups : V.mesh_groups, &mi))
         SKIP("indirect mesh draw: its record at %#llx is not aligned placed guest RAM (or no scratch memory): skipped", (unsigned long long)dw->ind);
     vka_span qi = {0};   // an indirect quad draw's VkDrawIndexedIndirectCommand, made outside the pass (qdx_args)
     if (quad_ind && !qdx_args(ind, &qi)) SKIP("indirect quad draw: its record at %#llx is not aligned placed guest RAM (or no conversion pipeline or scratch memory): skipped", (unsigned long long)ind);
@@ -2254,9 +2275,9 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
         uint32_t fm = fs->e->fout_mask;
         if ((umask & fm) && (umask & fm) == (amask & fm) && vka_shlib_module(fs->lib, fs->e, DMSH_VK_MOD_UINT)) variant = DMSH_VK_MOD_UINT;
         else if ((umask & fm) && fs->e->uint_mask == (umask & fm) && vka_shlib_module(fs->lib, fs->e, DMSH_VK_MOD_UINT_MIXED)) variant = DMSH_VK_MOD_UINT_MIXED;
-        else if ((d->color.blend_en & 1) && V.dual_src && vka_shlib_module(fs->lib, fs->e, DMSH_VK_MOD_DUAL)) {
+        else if ((d->color.blend_en & 1) && V.dual_src) {   // (the library's module, or one derived from the base: vka_shader_dual)
             blend_st b0 = adv_blend(d->blend[0]);
-            if (is_src1(b0.src_rgb) || is_src1(b0.dst_rgb) || is_src1(b0.src_a) || is_src1(b0.dst_a)) variant = DMSH_VK_MOD_DUAL;
+            if ((is_src1(b0.src_rgb) || is_src1(b0.dst_rgb) || is_src1(b0.src_a) || is_src1(b0.dst_a)) && vka_shader_dual((vka_shader *)fs)) variant = DMSH_VK_MOD_DUAL;
         }
         if ((fs->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) k.alpha_func = (uint8_t)d->color.alpha_func;
     }
@@ -2307,7 +2328,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
                 k.att[i].srca == VK_BLEND_FACTOR_ONE && k.att[i].dsta == VK_BLEND_FACTOR_ZERO && k.att[i].opa == VK_BLEND_OP_ADD) k.att[i] = (typeof(k.att[i])){.mask = (uint8_t)m};
         }
     }
-    if (src1_used) VRED_ONCE("a SRC1 blend factor with no dual-source module (MOD_DUAL; the profile's dual_want.tsv) or no dualSrcBlend: the second source reads as zero");
+    if (src1_used) VRED_ONCE("a SRC1 blend factor with no dual-source module (MOD_DUAL: none in the library and none derived, vka_shader_dual) or no dualSrcBlend: the second source reads as zero");
 
     PT(3);
     if (!mesh) vin_build(d, sh[0], &k);

@@ -120,6 +120,16 @@ int vka_tbuf_img_pending(int id, uint8_t dim, VkFormat f) {
     pthread_mutex_unlock(&g_mu);
     return p;
 }
+// The run of placed memory holding element e on: a segment's, or a virtual pool's mapped pages through its page table (vka_gpu_addr_run), with a pool nothing placed
+// yet placed first when place is set (Banana Native 2d6acab2, MIT). Bytes from it (at most the rest of the buffer), 0 = none. g_mu held; it is let go around the placement
+// A run in a virtual pool that maps no page (a hole) comes back with *buf VK_NULL_HANDLE: the image keeps zeros there, as the GPU reads a sparse pool's holes
+uint64_t nvn_sparse_hole(uint64_t a, uint64_t n) __attribute__((weak));
+static uint64_t piece(const tb_t *t, uint64_t e, uint64_t n, VkBuffer *buf, VkDeviceSize *off, int place) {
+    uint64_t a = t->addr + e * t->texel, want = (n - e) * t->texel, got = vka_gpu_addr_run(a, want, buf, off);
+    if (!got && place) { pthread_mutex_unlock(&g_mu); mtl_pool_need((const void *)(uintptr_t)a, want, "a buffer texture"); pthread_mutex_lock(&g_mu); got = vka_gpu_addr_run(a, want, buf, off); }
+    if (!got && nvn_sparse_hole && (got = nvn_sparse_hole(a, want))) { *buf = VK_NULL_HANDLE; *off = 0; }
+    return got;
+}
 void vka_tbuf_img_refresh(int id, uint8_t dim, VkFormat f, VkCommandBuffer cb) {
     tb_t t; int is2d;
     if (!cb || !vka_tbuf_img_on() || !tb_of(id, f, &t)) return;
@@ -129,19 +139,25 @@ void vka_tbuf_img_refresh(int id, uint8_t dim, VkFormat f, VkCommandBuffer cb) {
     timg *x = img_find(&t, is2d); if (!x) x = img_make(id, &t, is2d);
     if (!x || (x->copied && x->copied_frame == fr && !x->dirty)) { pthread_mutex_unlock(&g_mu); return; }
     uint64_t n = is2d ? t.elems : x->w, bytes = n * t.texel;
-    VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0;
-    if (vka_addr_run(t.addr, bytes, &buf, &off) < bytes) { pthread_mutex_unlock(&g_mu); mtl_pool_need((const void *)(uintptr_t)t.addr, bytes, "a buffer texture"); pthread_mutex_lock(&g_mu);
-        if (!(x = img_find(&t, is2d))) { pthread_mutex_unlock(&g_mu); return; } }   // (an image made meanwhile may have moved or dropped this one)   // (Banana Native 2d6acab2, MIT: a pool nothing placed)
-    if (vka_addr_run(t.addr, bytes, &buf, &off) < bytes) {
+    // The pieces of placed guest memory the buffer's bytes are in: usually one segment; a buffer the game assembled in a virtual pool from separate physical pools (each
+    // placed as a segment of its own) resolves through the pool's page table (vka_gpu_addr_run) and is copied piece by piece (FINAL FANTASY VII REBIRTH's 40 MB buffer
+    // texture, in 64 KB pages). Each piece starts and ends on a texel. Checked whole first, so a buffer that cannot be copied records nothing; emitted in a second pass
+    const char *bad = NULL; int np = 0, holes = 0;
+    for (uint64_t e = 0; e < n && !bad;) {
+        VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0; uint64_t got = piece(&t, e, n, &buf, &off, 1);
+        if (got && !buf) holes++;
+        if (!got) bad = "not in placed guest memory, a virtual pool's pages or its holes";
+        else if (off % t.texel) bad = "at a segment offset that is not a multiple of its texel size";
+        else if (got < (n - e) * t.texel && got % t.texel) bad = "split inside a texel between two pieces of memory";
+        else { e += got / t.texel; np++; }
+    }
+    if (!bad && !(x = img_find(&t, is2d))) { pthread_mutex_unlock(&g_mu); return; }   // piece() may have let go of g_mu to place a pool: an image made meanwhile may have moved or dropped this one
+    if (bad) {
         pthread_mutex_unlock(&g_mu); static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
-            VRED("buffer texture ID %d at %#llx: its %llu bytes are not in one segment of placed guest memory: not copied into its image", id, (unsigned long long)t.addr, (unsigned long long)bytes);
+            VRED("buffer texture ID %d at %#llx (%llu bytes): %s: not copied into its image", id, (unsigned long long)t.addr, (unsigned long long)bytes, bad);
         return;
     }
-    if (off % t.texel) {   // (Vulkan takes a copy's buffer offset only as a multiple of the texel's size)
-        pthread_mutex_unlock(&g_mu); static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
-            VRED("buffer texture ID %d at %#llx: offset %#llx in its segment is not a multiple of its texel size (%u): not copied into its image", id, (unsigned long long)t.addr, (unsigned long long)off, t.texel);
-        return;
-    }
+    if (np > 1) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VLOG("buffer texture ID %d at %#llx (%llu bytes): copied into its image from %d pieces of placed guest memory (%d of them a virtual pool's holes, zeros)", id, (unsigned long long)t.addr, (unsigned long long)bytes, np, holes); }
     vka_barrier(cb);   // the work recorded before (stores into the memory) before the copy reads it
     if (!x->laid) {
         VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -150,13 +166,27 @@ void vka_tbuf_img_refresh(int id, uint8_t dim, VkFormat f, VkCommandBuffer cb) {
         vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         x->laid = 1;
     }
-    VkBufferImageCopy rg[2]; uint32_t nr = 0;
-    if (is2d) {
-        uint32_t full = t.elems / ROW, rem = t.elems % ROW;
-        if (full) rg[nr++] = (VkBufferImageCopy){off, ROW, full, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ROW, full, 1}};
-        if (rem) rg[nr++] = (VkBufferImageCopy){off + (VkDeviceSize)full * ROW * t.texel, rem, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)full, 0}, {rem, 1, 1}};
-    } else rg[nr++] = (VkBufferImageCopy){off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {x->w, 1, 1}};
-    vk.vkCmdCopyBufferToImage(cb, buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+    if (holes) {   // zeros where the pool maps nothing (and whatever an earlier copy left there cleared)
+        VkClearColorValue z; memset(&z, 0, sizeof z); VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vk.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
+        vka_barrier(cb);
+    }
+    for (uint64_t e = 0; e < n;) {   // each piece's elements [e, e + k) as image regions: in 2D a partial first row, whole rows, a partial last row
+        VkBuffer pbuf = VK_NULL_HANDLE; VkDeviceSize off = 0; uint64_t k = piece(&t, e, n, &pbuf, &off, 0) / t.texel;   // (place 0: the check placed what it needed, so g_mu stays held while x is used)
+        if (!k) break;   // (checked above)
+        uint64_t e0 = e; e += k;
+        if (!pbuf) continue;   // a hole: cleared to zeros above
+        VkBufferImageCopy rg[3]; uint32_t nr = 0;
+        if (is2d) {
+            uint32_t c = (uint32_t)(e0 % ROW), r = (uint32_t)(e0 / ROW);
+            if (c) { uint32_t m = (uint32_t)(k < ROW - c ? k : ROW - c); rg[nr++] = (VkBufferImageCopy){off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {(int32_t)c, (int32_t)r, 0}, {m, 1, 1}};
+                     off += (VkDeviceSize)m * t.texel; k -= m; r++; }
+            if (k >= ROW) { uint32_t full = (uint32_t)(k / ROW); rg[nr++] = (VkBufferImageCopy){off, ROW, full, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)r, 0}, {ROW, full, 1}};
+                            off += (VkDeviceSize)full * ROW * t.texel; k -= (uint64_t)full * ROW; r += full; }
+            if (k) rg[nr++] = (VkBufferImageCopy){off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)r, 0}, {(uint32_t)k, 1, 1}};
+        } else rg[nr++] = (VkBufferImageCopy){off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {(int32_t)e0, 0, 0}, {(uint32_t)k, 1, 1}};
+        vk.vkCmdCopyBufferToImage(cb, pbuf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+    }
     vka_barrier(cb);   // the copy before the reads
     x->copied = 1; x->copied_frame = fr; x->dirty = 0; x->last = fr; g_x.last[x - g_i] = fr;
     static int noted; if (!noted++) VLOG("buffer textures read through image bindings: copied from guest memory into %s images on the GPU at their first use in a frame and after GPU writes (first: texture ID %d, %u elements, VkFormat %d)",

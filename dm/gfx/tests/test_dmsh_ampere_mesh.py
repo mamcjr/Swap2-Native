@@ -117,6 +117,28 @@ class Mesh(unittest.TestCase):
         # SPIR-V 1.4: the entry point lists every global variable
         self.assertEqual(set(ep[2 + (len(b'main') + 4) // 4:]), {v[1] for v in ops[OP_VARIABLE] if v[2] != 7})
 
+    def test_mesh_primitive_id(self):   # Resident Evil Requiem's mesh programs: per-primitive value 0 the primitive ID (code 133), value 2 g1.x
+        (_, ops), res = self.translate(self.MESH, stage='ms', local=[32, 1, 1], mesh=[64, 32, 64, 0, 1, 2, 3, 4, 5, -1, 133, -3, 8, -2, 3])
+        decos = {}
+        for dc in ops[OP_DECORATE]: decos.setdefault(dc[0], {})[dc[1]] = dc[2:]
+        prim_id = [v for v, d in decos.items() if d.get(DEC_BUILTIN) == [7]]   # BuiltIn PrimitiveId
+        self.assertEqual(len(prim_id), 1); self.assertIn(DEC_PER_PRIMITIVE, decos[prim_id[0]])
+        self.assertEqual(res['mesh']['primitive_locations'], [1])
+        self.refused(self.MESH, 'plane code out of range', stage='ms', local=[32, 1, 1], mesh=[64, 32, 64, 0, 1, 2, 3, 133, -1, 8])   # per vertex it is not known
+        # the compute fallback (vk_android_mesh.py): its pulling vertex stage hands the primitive ID on as a flat int at DMSH_VK_MESH_PRIMITIVE_ID_LOCATION
+        import sys; sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools')); import vk_android_mesh
+        r, work = self.run_jobs(self.MESH, stage='ms', local=[32, 1, 1], mesh=[64, 32, 64, 0, 1, 2, 3, 4, 5, -1, 133, -3, 8, -2, 3])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        _, vs, _ = vk_android_mesh.lower((work / 'k.spv').read_bytes())
+        vparsed = parse(vs)
+        vdecos = {}
+        for dc in vparsed[1][OP_DECORATE]: vdecos.setdefault(dc[0], {})[dc[1]] = dc[2:]
+        self.assertTrue(any(d.get(DEC_LOCATION) == [vk_android_mesh.PRIMITIVE_ID_LOCATION] and 14 in d for d in vdecos.values()), vdecos)
+        if VAL:
+            (work / 'v.spv').write_bytes(vs)
+            v = subprocess.run([VAL, '--target-env', 'vulkan1.3', str(work / 'v.spv')], capture_output=True, text=True)
+            self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+
     def test_mesh_position_invariant(self):   # under relaxed precision, as the vertex stages' gl_Position: a depth pre-pass and then EQUAL must see the same position
         for reduced in (True, False):
             with self.subTest(reduced=reduced):

@@ -53,6 +53,33 @@ int vka_spv_mesh_fragment(uint32_t *w, size_t *nw) {
 #include <string.h>
 #include <stdio.h>
 
+// The PrimitiveId input of a pixel shader drawn with mesh programs, in the compute fallback's pipeline: the pulling vertex stage writes the mesh program's per-primitive
+// primitive ID as a flat int at `location` (vk_android_mesh.py _vertex, DMSH_VK_MESH_PRIMITIVE_ID_LOCATION), and the hardware's own primitive ID would count the fallback
+// draw's triangles instead. Its BuiltIn decoration becomes that Location, with Flat unless it has one already. NULL: no PrimitiveId input (or a malformed module)
+uint32_t *vka_spv_mesh_primitive_id(const uint32_t *w, size_t nw, uint32_t location, size_t *on) {
+    if (!w || nw < 5 || w[0] != 0x07230203) return NULL;
+    uint32_t var = 0; int flat = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16; if (!n || n > nw - i) return NULL;
+        if ((w[i] & 65535) == 71 && n == 4 && w[i + 2] == 11 && w[i + 3] == 7) var = w[i + 1];
+        i += n;
+    }
+    if (!var) return NULL;
+    for (size_t i = 5; i < nw; i += w[i] >> 16) if ((w[i] & 65535) == 71 && (w[i] >> 16) == 3 && w[i + 1] == var && w[i + 2] == 14) flat = 1;
+    uint32_t *o = malloc((nw + 3) * 4); if (!o) return NULL;
+    size_t k = 0;
+    for (size_t i = 0; i < 5; i++) o[k++] = w[i];
+    for (size_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16;
+        if ((w[i] & 65535) == 71 && n == 4 && w[i + 1] == var && w[i + 2] == 11 && w[i + 3] == 7) {
+            o[k++] = 4u << 16 | 71; o[k++] = var; o[k++] = 30; o[k++] = location;
+            if (!flat) { o[k++] = 3u << 16 | 71; o[k++] = var; o[k++] = 14; }
+        } else for (uint32_t j = 0; j < n; j++) o[k++] = w[i + j];
+        i += n;
+    }
+    *on = k; return o;
+}
+
 enum { OpExtInst = 12, OpName = 5, OpMemberName = 6, OpEntryPoint = 15, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypePointer = 32, OpFunction = 54,
        OpVariable = 59, OpLoad = 61, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpDecorate = 71, OpMemberDecorate = 72, OpBitcast = 124,
        OpDecorateId = 332, OpDecorateString = 5632, OpMemberDecorateString = 5633 };
@@ -453,6 +480,46 @@ int vka_spv_gs_claim(const uint32_t *w, size_t nw, uint32_t binding, uint32_t **
 // through an access chain) stores the OpBitcast of its value, and each load of one is bit-cast back. The bits reach the target unchanged, as on the Switch.
 // Mario Kart World's fragment dcb0504c844f1ecc (DrivePassShaderDefault, paired with task-less mesh programs: by their shape ShadingRateWrite) writes its UINT target 0 this way
 enum { SCOutput = 3 };
+// Dual-source blending without a library variant (vka_shader.c, DMSH_VK_MOD_DUAL): the Output variables with a Location must be exactly two, at 0 and 1, and none may have an
+// Index yet; the Location 1 decoration becomes Location 0 and an Index 1 decoration follows it. Built-in outputs (gl_FragDepth, the sample mask) keep theirs
+uint32_t *vka_spv_dual_source(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn) {
+    enum { DecIndex = 32 };
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3]; uint8_t *out = calloc(bound ? bound : 1, 1); uint32_t *loc = calloc(bound ? bound : 1, 4); uint32_t *o = NULL;
+    if (!out || !loc) { snprintf(err, errn, "out of memory"); goto fail; }
+    for (uint32_t i = 0; i < bound; i++) loc[i] = ~0u;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) { snprintf(err, errn, "bad instruction at word %zu", i); goto fail; }
+        if (op == OpVariable && len >= 4 && w[i + 3] == SCOutput && w[i + 2] < bound) out[w[i + 2]] = 1;
+        else if (op == OpDecorate && len >= 4 && w[i + 1] < bound && w[i + 2] == DecLocation) loc[w[i + 1]] = w[i + 3];
+        i += len;
+    }
+    uint32_t var1 = ~0u; int n0 = 0, n1 = 0, other = 0;
+    for (uint32_t id = 0; id < bound; id++) {
+        if (!out[id] || loc[id] == ~0u) continue;
+        if (loc[id] == 0) n0++; else if (loc[id] == 1) { n1++; var1 = id; } else other++;
+    }
+    if (n0 != 1 || n1 != 1 || other) { snprintf(err, errn, "the colour outputs are not exactly locations 0 and 1 (%d at 0, %d at 1, %d others)", n0, n1, other); goto fail; }
+    for (size_t i = 5; i < nw; i += w[i] >> 16)
+        if ((w[i] & 0xffff) == OpDecorate && (w[i] >> 16) >= 3 && w[i + 2] == DecIndex && w[i + 1] < bound && out[w[i + 1]]) { snprintf(err, errn, "an output already has an Index"); goto fail; }
+    if (!(o = malloc((nw + 4) * 4))) { snprintf(err, errn, "out of memory"); goto fail; }
+    size_t n = 0; int done = 0;
+    for (size_t i = 0; i < 5; i++) o[n++] = w[i];
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        memcpy(o + n, w + i, len * 4);
+        if (!done && op == OpDecorate && len == 4 && w[i + 1] == var1 && w[i + 2] == DecLocation) {
+            o[n + 3] = 0; n += len;
+            o[n++] = 4u << 16 | OpDecorate; o[n++] = var1; o[n++] = DecIndex; o[n++] = 1; done = 1;
+        } else n += len;
+        i += len;
+    }
+    if (!done) { snprintf(err, errn, "the Location 1 decoration was not found"); goto fail; }
+    free(out); free(loc); *out_nw = n; return o;
+fail:
+    free(out); free(loc); free(o); return NULL;
+}
 uint32_t *vka_spv_fout_retype(const uint32_t *w, size_t nw, uint32_t umask, uint32_t smask, size_t *out_nw, char *err, size_t errn) {
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
     uint32_t *cls = NULL, *loc = NULL, *ty = NULL; vec_t o = {0};   // cls[id]: 1 uint / 2 int, bit 4 the whole variable (else a component chain); ty: for each float type id its components (1..4), 0 none

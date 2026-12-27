@@ -222,6 +222,53 @@ static void test_walk(void) {
         pn_ = vka_walk(&p, 1, &pe, pb, 0, 64, rd, NULL, pr, 8, NULL, pwhy, sizeof pwhy);
         CHECK(pn_ == 5 && pr[0].what == VKA_R_NULL && pr[3].what == VKA_R_NULL, "no registration known: none (%d %d)", pr[0].what, pr[3].what);
     }
+    {   // A texture and its sampler in two words of a uniform buffer (TEX_UBO + SAMP_UBO at another word): the shader ORs a separate texture handle and a separate sampler
+        // handle in either order, so each ID comes from its own word, or from the other word when its own has none (vka_bind.c ubo_pair_ids; FINAL FANTASY VII REBIRTH's
+        // tonemap 971bb236477c35ae: the sampler word at byte 64 is the "texture" word of its three interface layers, which read as unbound, a black frame)
+        static vka_bstate q; memset(&q, 0, sizeof q);
+        q.ubo[1][0] = (vka_range){0x10200, 256}; q.ubo[1][2] = (vka_range){0x10300, 64}; q.tex_base = 100; q.samp_base = 200;
+        const uint32_t T = 7, S = 9u << 20, NONE = 0xffffffffu;
+        vka_res qr[4]; char qwhy[200] = ""; dmsh_vk_entry qe = {.stage = DMSH_VK_STAGE_FS, .bind_count = 1};
+        #define PAIR(w0, w1, sreg_, soff_) do { uint32_t a_ = (w0), b_ = (w1); memset(g_mem + 0x200, 0, 0x140); memcpy(g_mem + 0x200 + 8, &a_, 4); \
+            memcpy(g_mem + ((sreg_) == 2 ? 0x300 : 0x200) + (soff_), &b_, 4); \
+            dmsh_vk_bind pb_ = {.kind = DMSH_VK_KIND_TEX_UBO, .desc = 1, .binding = 300, .count = 1, .reg = 0, .off = 8, .skind = DMSH_VK_KIND_SAMP_UBO, .sreg = (sreg_), .soff = (soff_), .dim = 1}; \
+            qr[0] = (vka_res){0}; int n_ = vka_walk(&q, 1, &qe, &pb_, 0, 64, rd, NULL, qr, 4, NULL, qwhy, sizeof qwhy); CHECK(n_ == 1, "pair walk: %d (%s)", n_, qwhy); } while (0)
+        PAIR(T, S, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 107 && qr[0].sid == 209, "pair, texture word first: %d %d/%d", qr[0].what, qr[0].tid, qr[0].sid);
+        PAIR(S, T, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 107 && qr[0].sid == 209, "pair, sampler word first: %d %d/%d", qr[0].what, qr[0].tid, qr[0].sid);
+        PAIR(0, T, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 107 && qr[0].sid == VKA_SAMP_ZERO, "pair, empty word first: %d %d/%d", qr[0].what, qr[0].tid, qr[0].sid);
+        PAIR(T, 0, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 107 && qr[0].sid == 0, "pair, empty sampler word: as before: %d %d/%d", qr[0].what, qr[0].tid, qr[0].sid);
+        PAIR(S, 0, 0, 64); CHECK(qr[0].what == VKA_R_NULL, "pair, a sampler and nothing: no texture: %d %d", qr[0].what, qr[0].tid);
+        PAIR(NONE, T, 0, 64); CHECK(qr[0].what == VKA_R_NULL, "pair, all ones first: none: %d %d", qr[0].what, qr[0].tid);
+        PAIR(T, NONE, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 107 && qr[0].sid == 0, "pair, all ones as the sampler word: as before: %d %d/%d", qr[0].what, qr[0].tid, qr[0].sid);
+        PAIR(S, NONE, 0, 64); CHECK(qr[0].what == VKA_R_NULL, "pair, a sampler and all ones: none: %d %d", qr[0].what, qr[0].tid);
+        PAIR(5 | 6u << 20, 8 | 2u << 20, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 105 && qr[0].sid == 202, "pair of combined handles: each word its own field, as before: %d/%d", qr[0].tid, qr[0].sid);
+        PAIR(0, 8 | 2u << 20, 0, 64); CHECK(qr[0].what == VKA_R_NULL, "masked pair, no texture and a combined handle as the sampler word: no texture, as before: %d %d", qr[0].what, qr[0].tid);
+        PAIR(5 | 6u << 20, 0, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 105 && qr[0].sid == 0, "masked pair, a combined handle and an empty sampler word: no sampler, as before: %d/%d", qr[0].tid, qr[0].sid);
+        PAIR(5 | 6u << 20, 7, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 105 && qr[0].sid == VKA_SAMP_ZERO, "masked pair, a combined handle and a texture handle: the reserved sampler, as before: %d/%d", qr[0].tid, qr[0].sid);
+        PAIR(S, 8 | 2u << 20, 0, 64); CHECK(qr[0].what == VKA_R_NULL, "a sampler handle and a combined handle: no texture, as before: %d %d", qr[0].what, qr[0].tid);
+        PAIR(S, T, 2, 16); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 107 && qr[0].sid == 209, "pair across two uniform slots, sampler word first: %d %d/%d", qr[0].what, qr[0].tid, qr[0].sid);
+        PAIR(S, T, 2, 64); CHECK(qr[0].what == VKA_R_NULL, "pair whose other word lies past the bound size: none: %d %d", qr[0].what, qr[0].tid);
+        q.tex_base = 300; q.tex_known = slot0_known;   // a pool past the first with a texture at its slot 0: the other word's ID wins over slot 0
+        PAIR(S, T, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 307 && qr[0].sid == 209, "pair, sampler word first, slot 0 registered: %d %d/%d", qr[0].what, qr[0].tid, qr[0].sid);
+        PAIR(S, 0, 0, 64); CHECK(qr[0].what == VKA_R_TEX && qr[0].tid == 300 && qr[0].sid == 209, "pair, a sampler and nothing, slot 0 registered: slot 0, and the sampler: %d %d/%d", qr[0].what, qr[0].tid, qr[0].sid);
+        q.tex_base = 100; q.tex_known = NULL;
+        {   // the tonemap's layout: one sampler word at byte 64, texture words at 8 and 32; records (8, 64) and (64, 32)
+            memset(g_mem + 0x200, 0, 0x140); uint32_t t1 = 7, t2 = 12, sw = 9u << 20; memcpy(g_mem + 0x208, &t1, 4); memcpy(g_mem + 0x220, &t2, 4); memcpy(g_mem + 0x240, &sw, 4);
+            dmsh_vk_bind tb[] = {
+                {.kind = DMSH_VK_KIND_TEX_UBO, .desc = 1, .binding = 300, .count = 1, .reg = 0, .off = 8, .skind = DMSH_VK_KIND_SAMP_UBO, .sreg = 0, .soff = 64, .dim = 1},
+                {.kind = DMSH_VK_KIND_TEX_UBO, .desc = 1, .binding = 301, .count = 1, .reg = 0, .off = 64, .skind = DMSH_VK_KIND_SAMP_UBO, .sreg = 0, .soff = 32, .dim = 1},
+                {.kind = DMSH_VK_KIND_SAMP_UBO, .desc = 0, .binding = 302, .count = 1, .reg = 0, .off = 8},                              // a sampler on its own at a texture word: not a pair
+                {.kind = DMSH_VK_KIND_TEX_UBO, .desc = 1, .binding = 303, .count = 1, .reg = 0, .off = 64, .skind = DMSH_VK_KIND_SAMP_ID, .sreg = 4, .dim = 1},   // a constant sampler: not a pair
+            };
+            dmsh_vk_entry te = {.stage = DMSH_VK_STAGE_FS, .bind_count = 4};
+            int tn = vka_walk(&q, 1, &te, tb, 0, 64, rd, NULL, qr, 4, NULL, qwhy, sizeof qwhy);
+            CHECK(tn == 4 && qr[0].what == VKA_R_TEX && qr[0].tid == 107 && qr[0].sid == 209 && qr[1].what == VKA_R_TEX && qr[1].tid == 112 && qr[1].sid == 209,
+                  "one sampler word shared by pairs in both orders: %d, %d/%d %d/%d (%s)", tn, qr[0].tid, qr[0].sid, qr[1].tid, qr[1].sid, qwhy);
+            CHECK(tn == 4 && qr[2].what == VKA_R_TEX && qr[2].tid == 0 && qr[2].sid == VKA_SAMP_ZERO, "a sampler on its own reads its own word only: %d %d/%d", qr[2].what, qr[2].tid, qr[2].sid);
+            CHECK(tn == 4 && qr[3].what == VKA_R_NULL, "a texture word with a constant sampler reads its own word only: %d %d", qr[3].what, qr[3].tid);
+        }
+        #undef PAIR
+    }
     // A storage buffer off the device's alignment is refused (SHADERS.md open problem 2)
     dmsh_vk_bind un = {.kind = DMSH_VK_KIND_SBUF, .desc = 7, .binding = 256, .count = 1, .reg = 4};
     dmsh_vk_entry e1 = {.stage = DMSH_VK_STAGE_FS, .bind_count = 1};
@@ -279,6 +326,14 @@ static void test_walk(void) {
     vka_drv_fill(&s, 7, 0, 0, d);
     memcpy(&a, d + DMSH_C0_SSBO_MS + 16 * 2, 8); memcpy(&sz, d + DMSH_C0_SSBO_MS + 16 * 2 + 8, 4); CHECK(a == 0x70200 && sz == 0x82, "c0 mesh storage table");
     memcpy(&a, d + DMSH_C0_SSBO_TS, 8); CHECK(a == 0, "mesh stage: no task table");
+    // A 3D mesh draw's first-dimension count: the mesh stage's c0 + 0x8e0 only, outside both storage tables, 0 for every other draw
+    memcpy(&w, d + VKA_C0_MESH_GROUPS_X, 4); CHECK(w == 0, "mesh stage of a draw that is not 3D: no count: %#x", w);
+    s.mesh_x = 37; vka_drv_fill(&s, 7, 0, 0, d); memcpy(&w, d + VKA_C0_MESH_GROUPS_X, 4); CHECK(w == 37, "3D mesh draw: the first dimension's count at c0 + 0x8e0: %u", w);
+    memcpy(&a, d + DMSH_C0_SSBO_MS + 16 * 15, 8); CHECK(a == 0x70f00, "the count leaves the mesh storage table as it was");
+    s.mesh_x = 0xffffffffu; vka_drv_fill(&s, 7, 0, 0, d); memcpy(&w, d + VKA_C0_MESH_GROUPS_X, 4); CHECK(w == 0xffffffffu, "indirect 3D mesh draw: all ones");
+    for (int st = 0; st < 7; st++) { vka_drv_fill(&s, st, 0, 0, d); memcpy(&w, d + VKA_C0_MESH_GROUPS_X, 4); CHECK(w == 0, "stage %d: no mesh count: %#x", st, w); }
+    CHECK(VKA_C0_MESH_GROUPS_X >= DMSH_C0_SSBO_MS + 16 * DMSH_C0_SSBO_SLOTS && VKA_C0_MESH_GROUPS_X + 4 <= DMSH_DRV_SIZE, "the count's word inside the segment, past the mesh table");
+    s.mesh_x = 0; vka_drv_fill(&s, 7, 0, 0, d);
     CHECK(DMSH_C0_SSBO_TS + 16 * DMSH_C0_SSBO_SLOTS <= DMSH_C0_SSBO_MS && DMSH_C0_SSBO_MS + 16 * DMSH_C0_SSBO_SLOTS <= DMSH_DRV_SIZE, "task / mesh tables inside the segment");
     CHECK(vka_walk(&s, 7, &e1, &un, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 32, NULL, why, sizeof why) == 1, "walk of a mesh-stage shader");
     CHECK(vka_walk(&s, 8, &e1, &un, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 32, NULL, why, sizeof why) == VKA_WALK_REFUSE, "NVN stage 8 refused");

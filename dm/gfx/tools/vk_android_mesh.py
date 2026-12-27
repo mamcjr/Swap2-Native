@@ -7,8 +7,12 @@ This module is part of DMSH_VK_CHAIN (vk_android_build.py).
 """
 import struct
 import vk_android_spv as spv
+import vk_android_delta
 
-OUT, PAYLOAD, OFFSETS, INFO, SOURCE = range(384, 389)
+PRIMITIVE_ID_LOCATION = vk_android_delta.vk_values()['MESH_PRIMITIVE_ID_LOCATION']
+
+_VK = vk_android_delta.vk_values()
+OUT, PAYLOAD, OFFSETS, INFO, SOURCE = (_VK['MESH_' + n] for n in ('OUT', 'PAYLOAD', 'OFFSETS', 'INFO', 'SOURCE'))
 COMPUTE, VERTEX = 5, 6
 SC_PRIVATE, SC_WORKGROUP, SC_PAYLOAD = 6, 4, 5402
 
@@ -469,6 +473,10 @@ def _vertex(compute, out_var, group_type, outputs, decos, member_decos, meta):
                 elif built == [1] and et == b.f:
                     clipped.append((dest, m.add_const(b.f, 0x3f800000)))  # (PointSize 1: defined, not needed)
                 b.emit(62, dest, value)
+        elif d.get(11) == [7]:   # the primitive ID: a flat int at the location the pixel shader's fragment rewrite reads (dmsh_abi_vk.h DMSH_VK_MESH_PRIMITIVE_ID_LOCATION)
+            if any(decos[o].get(30) == [PRIMITIVE_ID_LOCATION] for o in outputs): raise ValueError(f'Mesh generic at location {PRIMITIVE_ID_LOCATION}, where the primitive ID goes')
+            dest = b.global_(el, 3); b.deco(dest, 30, PRIMITIVE_ID_LOCATION); b.deco(dest, 14)
+            b.emit(62, dest, b.load(el, b.ac(el, out_var, b.c(0), group, b.c(k), which)))
         else:
             if 30 not in d: raise ValueError('Mesh generic without location')
             dest = b.global_(el, 3); b.deco(dest, 30, *d[30])

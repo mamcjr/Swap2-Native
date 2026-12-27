@@ -163,7 +163,7 @@ Each shader's binding records (`dmsh_vk_bind`) give the kind, the Vulkan descrip
 | `SBUF_UBO` reg, off | `STORAGE_BUFFER` | the address the game keeps in uniform slot reg at byte off, bound as `SBUF` |
 | `UBO_PTR` reg | `STORAGE_BUFFER` | compute uniform slot reg, through its `c0` entry (`DMSH_C0_CS_UBO`), bound as `SBUF` |
 | `TEX` reg + `skind` | `COMBINED_IMAGE_SAMPLER` (or `SAMPLED_IMAGE`) | the texture ID of slot reg's handle (combined slots `0x20 + 8 r`, separate textures 128 + r) and the sampler the sampler half names: `SAMP_TEX` the same handle's sampler ID, `SAMP` separate sampler slot sreg, `SAMP_ID` the constant sampler ID sreg, `SAMP_UBO` the handle in uniform slot sreg at byte soff |
-| `TEX_UBO` reg, off | `COMBINED_IMAGE_SAMPLER` | the 32-bit handle in uniform slot reg at byte off (low 20 bits texture ID, high 12 sampler ID), sampler as above |
+| `TEX_UBO` reg, off | `COMBINED_IMAGE_SAMPLER` | the 32-bit handle in uniform slot reg at byte off (low 20 bits texture ID, high 12 sampler ID), sampler as above. With `SAMP_UBO` at another word the two words are a pair the shader ORs in either order: an ID its own word lacks is the other word's (`ubo_pair_ids`; [the entry](../docs/reference/shaders.md#texture-and-sampler-words-in-either-order)) |
 | `TBUF` reg | `UNIFORM_TEXEL_BUFFER` | the buffer texture in slot reg. Flag `FETCH1D` on a `TEX`: a 1D integer fetch the translator made a 2D read of 16384-texel rows (`tbuf_as_2d`) |
 | `IMG` reg | `STORAGE_IMAGE` / `STORAGE_TEXEL_BUFFER` | image slot reg (`c2 0x120 + 8 r`). Flags `RW`, `ATOMIC` (R32Uint / R32Sint only) |
 | `TEX_C2A` / `SAMP_C2A` off | arrays, count elements | element k from the c2 handle at byte off + 8 k; `soff` a sampler word ORed into every element |

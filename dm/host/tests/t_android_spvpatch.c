@@ -79,6 +79,23 @@ static const uint32_t SPV_QUAD_FRAG[] = {
     0x00000008, 0x00000012, 0x00000010, 0x0000000d, 0x00060159, 0x00000007, 0x00000013, 0x0000000c, 0x00000011, 0x00000012, 0x00050080, 0x00000008, 0x00000014,
     0x00000010, 0x0000000e, 0x00060159, 0x00000007, 0x00000015, 0x0000000c, 0x00000011, 0x00000014, 0x00050083, 0x00000007, 0x00000016, 0x00000013, 0x00000015,
     0x0003003e, 0x00000004, 0x00000016, 0x000100fd, 0x00010038};
+static const uint32_t SPV_DUAL_FRAG[] = {   // layout(location 0) out vec4 c0; layout(location 1) out vec4 c1; c0 = v; c1 = v.wzyx (glslangValidator -V)
+    0x07230203, 0x00010000, 0x0008000b, 0x00000010, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0008000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x0000000b, 0x0000000d,
+    0x00030010, 0x00000004, 0x00000007, 0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004,
+    0x6e69616d, 0x00000000, 0x00030005, 0x00000009, 0x00003063, 0x00030005, 0x0000000b, 0x00000076,
+    0x00030005, 0x0000000d, 0x00003163, 0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00040047,
+    0x0000000b, 0x0000001e, 0x00000000, 0x00040047, 0x0000000d, 0x0000001e, 0x00000001, 0x00020013,
+    0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017,
+    0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008, 0x00000003, 0x00000007, 0x0004003b,
+    0x00000008, 0x00000009, 0x00000003, 0x00040020, 0x0000000a, 0x00000001, 0x00000007, 0x0004003b,
+    0x0000000a, 0x0000000b, 0x00000001, 0x0004003b, 0x00000008, 0x0000000d, 0x00000003, 0x00050036,
+    0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x00000007,
+    0x0000000c, 0x0000000b, 0x0003003e, 0x00000009, 0x0000000c, 0x0004003d, 0x00000007, 0x0000000e,
+    0x0000000b, 0x0009004f, 0x00000007, 0x0000000f, 0x0000000e, 0x0000000e, 0x00000003, 0x00000002,
+    0x00000001, 0x00000000, 0x0003003e, 0x0000000d, 0x0000000f, 0x000100fd, 0x00010038,
+};
 int main(void) {
     int val = have_val();
     {   // Mesh fragments may already mark integer inputs Flat. Keep one Flat and
@@ -94,6 +111,19 @@ int main(void) {
         uint32_t broken[]={0x07230203,0x00010600,0,16,0,3u<<16|71,2};
         z=sizeof broken/4;
         CHECK(!vka_spv_mesh_fragment(broken,&z), "malformed mesh fragment rejected");
+    }
+    {   // The compute fallback's primitive ID: BuiltIn PrimitiveId becomes Location 30 with Flat; one already Flat keeps one; no PrimitiveId input, no module
+        uint32_t w[] = {0x07230203,0x00010600,0,16,0, 4u<<16|71,5,11,7, 3u<<16|71,6,14};
+        size_t on = 0; uint32_t *o = vka_spv_mesh_primitive_id(w, sizeof w/4, 30, &on);
+        CHECK(o && on == 5+4+3+3, "primitive ID rewritten");
+        CHECK(o && o[5] == (4u<<16|71) && o[6] == 5 && o[7] == 30 && o[8] == 30 && o[9] == (3u<<16|71) && o[10] == 5 && o[11] == 14, "Location 30 and Flat");
+        free(o);
+        uint32_t f[] = {0x07230203,0x00010600,0,16,0, 3u<<16|71,5,14, 4u<<16|71,5,11,7};
+        o = vka_spv_mesh_primitive_id(f, sizeof f/4, 30, &on);
+        CHECK(o && on == sizeof f/4 && o[10] == 30 && o[11] == 30, "an input already Flat gets no second Flat");
+        free(o);
+        uint32_t none[] = {0x07230203,0x00010600,0,16,0, 4u<<16|71,5,11,15};
+        CHECK(!vka_spv_mesh_primitive_id(none, sizeof none/4, 30, &on), "no PrimitiveId input: not rewritten");
     }
     size_t n = sizeof SPV_TRI_VERT / 4, on = 0; char err[200] = "";
     uint32_t *o = vka_spv_vin_retype(SPV_TRI_VERT, n, 1, 2, &on, err, sizeof err);
@@ -120,6 +150,21 @@ int main(void) {
         }
         CHECK(!vka_spv_fout_retype(SPV_TRI_FRAG, fn, 2, 0, &on, err, sizeof err), "a location the module does not write is refused");
         CHECK(!vka_spv_fout_retype(SPV_TRI_FRAG, fn, 1, 1, &on, err, sizeof err), "a location both uint and int is refused");
+    }
+    {   // Dual-source blending without a library variant (vka_spv_dual_source): output 1 moved to Location 0, Index 1; a shader with one colour output is refused
+        size_t dn = sizeof SPV_DUAL_FRAG / 4;
+        uint32_t *f = vka_spv_dual_source(SPV_DUAL_FRAG, dn, &on, err, sizeof err);
+        CHECK(f, "two-output fragment shader not given a dual-source output: %s", err);
+        if (f) {
+            CHECK(on == dn + 4, "one decoration added: %zu words from %zu", on, dn);
+            int loc0 = 0, idx1 = 0;
+            for (size_t i = 5; i < on; i += f[i] >> 16) if ((f[i] & 0xffff) == 71 && (f[i] >> 16) == 4) { if (f[i + 2] == 30 && f[i + 3] == 0) loc0++; if (f[i + 2] == 32 && f[i + 3] == 1) idx1++; }
+            CHECK(loc0 == 3 && idx1 == 1, "both outputs (and the input) at Location 0, one Index 1: %d / %d", loc0, idx1);
+            if (val) CHECK(validate(f, on, "dual-source fragment"), "valid SPIR-V");
+            size_t on2 = 0; CHECK(!vka_spv_dual_source(f, on, &on2, err, sizeof err), "a module rewritten already is refused");
+            free(f);
+        }
+        CHECK(!vka_spv_dual_source(SPV_TRI_FRAG, sizeof SPV_TRI_FRAG / 4, &on, err, sizeof err), "a module with one colour output is refused");
     }
     {   // Formatted storage images bound to integer textures (vka_spv_img_retype)
         size_t n1 = sizeof SPV_IMG_M1 / 4, n2 = sizeof SPV_IMG_M2 / 4;

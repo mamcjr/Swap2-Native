@@ -152,6 +152,86 @@ class Nvn2TranslatorTests(unittest.TestCase):
         names = {r_['name'] for r_ in m.resources()}
         self.assertTrue({'cp_c24', 'cp_c25', 'cp_c27'}.issubset(names), names)
 
+    def test_nvn2_compute_c0_handle_ranges(self):
+        # c0: one uniform entry (0x10..0x20), two separate textures (0x20..0x30), one separate sampler (0x30..0x38), one image (0x38..0x40), size 0x40.
+        # SURED.ADD.S64.2D through the handle at c0 0x38 is image 0: c2 0x120 (word 0x48). Without +0xb4..+0xb6 (the job's form before them) the same
+        # offset is the fourth handle after the uniform entry, image slot 3: c2 0x138 (word 0x4e)
+        sured = sured_2d(op_code=0, size_code=5, bank=0, word_off=0x38 // 4, ra=4, rb=2)
+        code = mov_imm(2, 10) + mov_imm(3, 0) + mov_imm(4, 0) + mov_imm(5, 0) + sured + inst(*EXIT)
+        layout = [1, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0]
+        for extra, word in (([2, 1, 1], 0x48), ([], 0x4e)):
+            r, data, res = self.run_xlate(code, stage='cs', nvn2_cs=layout + extra)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.validate_spv(data)
+            self.assertEqual(res['images'][0]['handle'], word, res['images'])
+
+        # an image past the eight image slots of c2 is refused, not read from the separate texture table
+        sured9 = sured_2d(op_code=0, size_code=5, bank=0, word_off=(0x10 + 8 * 8) // 4, ra=4, rb=2)
+        r, data, _ = self.run_xlate(mov_imm(2, 10) + mov_imm(3, 0) + mov_imm(4, 0) + mov_imm(5, 0) + sured9 + inst(*EXIT), stage='cs',
+                                    nvn2_cs=[0, 0, 0, 0x10 + 8 * 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIsNone(data)
+
+    def test_bindless_constant_buffer_reads(self):
+        # cx[UR4][...] with a handle in UR4:UR5 (R2UR from R2, R3): ULDC UR6, cx[UR4][0x10] (0xab9, bit 91, URa at 24); LDC R8, cx[UR4][R2 + 0x20] (0x582, Rb at
+        # 64); MOV R9, cx[UR4][0x30] (form 5, bit 91, UR at 32); each value kept in shared memory. Resident Evil Requiem's shaders read their materials so
+        # (InstEmitAmpere.cs ABindlessConstant): the reads go to global memory through the raw pool table (gmem_map), not to a constant bank
+        def r2ur(ud, ra): return inst(0x000fe200000e0000, ra << 24 | ud << 16 | 0x73c2)
+        uldc_cx = inst(0x000fe40008000800, 0x10 << 38 | 4 << 24 | 6 << 16 | 0x7ab9)
+        ldc_cx = inst(0x000fe20008000800 | 2, 0x20 << 38 | 4 << 24 | 8 << 16 | 0x7582)
+        mov_cx = inst(0x000fc80008000f00, 0x30 << 38 | 4 << 32 | 9 << 16 | 0x7a02)
+        mov_ur = inst(0x000fe40008000f00, 6 << 32 | 10 << 16 | 0x7c02)   # MOV R10, UR6 (form 6)
+        handle = (0x83055d1240 >> 4) | (0x40 >> 4) << 45                # 64 bytes at 0x83055d1240
+        code = (mov_imm(2, handle & 0xffffffff) + mov_imm(3, handle >> 32) + r2ur(4, 2) + r2ur(5, 3) + uldc_cx + ldc_cx + mov_cx + mov_ur +
+                sts_u32(0, 8) + sts_u32(4, 9) + sts_u32(8, 10) + inst(*EXIT))
+        r, data, res = self.run_xlate(code, stage='cs', nvn2_cs=[0, 0, 0, 0x10, 0])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.validate_spv(data)
+        self.assertEqual(res['cbufs'], [], res)                                   # no constant bank read
+        self.assertEqual([b['cb_slot'] for b in res['sbufs']], [255], res)         # the pool table's sentinel slot (GlobalToStorage.GmemMapCbSlot)
+        self.assertTrue(any('memory pool table' in n for n in res['notes']), res['notes'])
+
+        # 0x582 without bit 91 is not a form this knows: refused
+        ldc_bad = inst(0x000fe20000000800 | 2, 0x20 << 38 | 4 << 24 | 8 << 16 | 0x7582)
+        r2, data2, _ = self.run_xlate(mov_imm(2, 0) + ldc_bad + sts_u32(0, 8) + inst(*EXIT), stage='cs', nvn2_cs=[0, 0, 0, 0x10, 0])
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIsNone(data2)
+
+    def test_a_handle_read_as_2d_and_as_a_2d_array_is_an_array(self):
+        # One handle (c[3][0x10] | sampler 0x104), TEX.LZ 2D and TEX.LZ ARRAY_2D: the binding is an array for both, in the declaration and the descriptor, and the 2D read
+        # takes layer 0 (ResourceManager.UnifyArrayTypes). Resident Evil Requiem's 46 pixel shaders (f616fa3f6367d930) read handle 0x3041000E so and failed spirv-val
+        # ("Expected Coordinate to have at least 3 components"); upstream nxnative met it on PRAGMATA. Encodings as upstream's test_dmsh_nvn2_buffers.py
+        mov_c3 = inst(0x000fe20000000f00, 0xa02 | 0x7 << 12 | 6 << 16 | 0x10 << 38 | 3 << 54)                                      # MOV R6, c[3][0x10]
+        lop3 = inst(0x000fe20000000000 | 0xff | 0xfc << 8 | 7 << 17 | 7 << 23, 0x812 | 0x7000 | 6 << 16 | 6 << 24 | 0x10400000 << 32)  # R6 |= 0x10400000
+        tex2d = (0x000fe20000000000 | 0xff | 1 << 8 | 7 << 17 | 1 << 23, 0x361 | 0x7000 | 7 << 16 | 2 << 24 | 6 << 32 | 1 << 61)       # TEX.LZ R7, R2, R6, 2D
+        texarr = (tex2d[0], tex2d[1] & ~(7 << 61) | 5 << 61)                                                                         # the same as ARRAY_2D
+        suatom = inst(0x004ea200001ee000, 0x00000c07030c7593)                                                                        # SUATOM.ADD adding R7: keeps the read
+        both = mov_c3 + lop3 + inst(*tex2d) + suatom + inst(*texarr) + suatom + inst(*EXIT)
+        r, data, res = self.run_xlate(both, stage='cs', nvn2_cs=[1, 0, 0, 0x40, 0])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.validate_spv(data)
+        self.assertEqual([t['type'] for t in res['textures'] if t['cbuf_slot'] not in (0, 2)], [0x103], res['textures'])   # Texture2D | Array, once
+        r, data, res = self.run_xlate(mov_c3 + lop3 + inst(*tex2d) + suatom + inst(*EXIT), stage='cs', nvn2_cs=[1, 0, 0, 0x40, 0])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([t['type'] for t in res['textures'] if t['cbuf_slot'] not in (0, 2)], [3], res['textures'])      # a 2D read alone stays 2D
+
+    def test_frnd_of_a_half(self):
+        # FRND.F16 R7, R6 (both sizes 1, at 75 and 84), as Resident Evil Requiem's pixel shader aee2f60c687103b4 at 0x480: rounded in 32 bits, the half in R7's low 16 bits
+        frnd16 = inst(0x000ff00000100800, 0x0000000600077307)
+        r, data, _ = self.run_xlate(mov_imm(6, 0x3e00) + frnd16 + sts_u32(0, 7) + inst(*EXIT), stage='cs', nvn2_cs=[0, 0, 0, 0x10, 0])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.validate_spv(data)
+        # a 16-bit source rounded to 32 bits is not a form this knows: refused
+        r2, data2, _ = self.run_xlate(mov_imm(6, 0) + inst(0x000ff00000101000, 0x0000000600077307) + sts_u32(0, 7) + inst(*EXIT), stage='cs', nvn2_cs=[0, 0, 0, 0x10, 0])
+        self.assertNotEqual(r2.returncode, 0)
+
+    def test_i2f_of_an_immediate_has_no_select(self):
+        # I2F.F16.S32 R15, -2 (form 4: the immediate fills 32..63), as Resident Evil Requiem's compute shader 5674a3963a1cdc8b at 0xd60: its top bits are not a byte select
+        i2f = inst(0x000e620000200c00, 0xfffffffe000f7906)
+        r, data, _ = self.run_xlate(i2f + sts_u32(0, 15) + inst(*EXIT), stage='cs', nvn2_cs=[0, 0, 0, 0x10, 0])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.validate_spv(data)
+
     def test_sured_u64_and_s64_vulkan_vs_metal(self):
         # SURED.MAX.U64.2D [R4], R2, c[3][0x10] (bank 3, word 4)
         sured_u64 = sured_2d(op_code=2, size_code=2, bank=3, word_off=4, ra=4, rb=2)
