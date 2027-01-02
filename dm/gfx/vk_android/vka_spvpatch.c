@@ -316,6 +316,68 @@ fail:
 #undef FAIL
 }
 
+// vka_spv_subgroup_warp: a task or mesh program's compute form (DMSH_VK_MOD_MESH_COMPUTE: one workgroup of up to 32 invocations is one Maxwell warp) on a device whose
+// compute subgroups are smaller than the warp (Mali: 16 lanes). The translator's lane ID is SubgroupLocalInvocationId, which there counts 0-15 twice in a workgroup: two
+// lanes work on each vertex and the upper half of every output is never written. Run as one-invocation subgroups (vka_spv_subgroup_single) every lane is lane 0. The lane
+// ID is the invocation's place in the workgroup, so it is read from LocalInvocationIndex: exact, and no driver rule about how subgroups fill a workgroup is needed.
+// What is left are the ballots. One used only as a vote (its words compared with 0: "does any lane need this?") decides between a long path and a shorter one that gives
+// each lane that takes it the same result, and is as right for 16 lanes as for a warp with 16 of its lanes off: kept as built, over the device's subgroup. Every ballot of
+// Resident Evil Requiem's 1,399 mesh programs but one's is such a vote; FINAL FANTASY VII REBIRTH's 3,410 have none. A ballot that counts or ranks lanes, a shuffle, a
+// lane mask or another subgroup built-in needs the whole warp: refused (err says which), the caller falls back. Returns the module (malloc'd, *out_nw words; the caller
+// frees it), NULL with err empty when it uses no subgroup built-in or operation, NULL with err set when refused
+uint32_t *vka_spv_subgroup_warp(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn) {
+#define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    enum { BILocalInvocationIndex = 29, BISubgroupIdLast = 40, ModeLocalSize = 17, OpExecutionMode = 16, OpConstantNull = 46, OpCompositeExtract = 81, OpIEqual = 170, OpINotEqual = 171 };
+    if (errn) err[0] = 0;
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3], lane = 0, index = 0; size_t lane_dec = 0, first_fn = nw; int ops = 0, sized = 0;
+    uint8_t *zero = calloc(bound, 1), *vote = calloc(bound, 1); uint32_t *o = NULL;   // zero[id]: a constant 0; vote[id]: a ballot's words, or a value made only of them
+    if (!zero || !vote) FAIL("out of memory");
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *a = w + i;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (op == OpFunction && first_fn == nw) first_fn = i;
+        if (op == OpDecorate && len >= 4 && a[2] == DecBuiltIn) {
+            if (a[3] == BISubgroupLocalInvocationId) { lane = a[1]; lane_dec = i + 3; }
+            else if (a[3] == BILocalInvocationIndex) index = a[1];
+            else if ((a[3] >= BISubgroupSize && a[3] <= BISubgroupIdLast) || (a[3] >= BIEq && a[3] <= BILt)) FAIL("it reads subgroup built-in %u", a[3]);
+        }
+        else if (op == OpExecutionMode && len >= 6 && a[2] == ModeLocalSize) {
+            if ((uint64_t)a[3] * a[4] * a[5] > 32) FAIL("a workgroup of %ux%ux%u, more than one warp", a[3], a[4], a[5]);
+            sized = 1;
+        }
+        else if (op == OpConstant && len == 4 && !a[3] && a[2] < bound) zero[a[2]] = 1;
+        else if (op == OpConstantNull && len == 3 && a[2] < bound) zero[a[2]] = 1;
+        else if (i >= first_fn && op >= OpGNUElect && op <= OpGNUQuadSwap) {
+            if (op != OpGNUAll && op != OpGNUAny && op != OpGNUBallot) FAIL("subgroup instruction %u works on the whole warp", op);
+            ops = 1; if (op == OpGNUBallot && len >= 5 && a[2] < bound) vote[a[2]] = 1;
+        }
+        else if (i >= first_fn) for (uint32_t k = 1; k < len; k++) {   // where a ballot's words go (definitions come before their uses here: a phi is refused)
+            if (a[k] >= bound || !vote[a[k]]) continue;   // (a result's own id is new here, never marked)
+            if ((op == OpCompositeExtract && k == 3) || (op == OpSelect && k >= 4) || ((op == OpBitcast || op == OpCopyObject) && k == 3)) { if (a[2] < bound) vote[a[2]] = 1; break; }
+            if ((op == OpIEqual || op == OpINotEqual) && len == 5 && a[k == 3 ? 4 : 3] < bound && zero[a[k == 3 ? 4 : 3]]) break;
+            FAIL("a ballot's lanes are used by instruction %u, not only compared with 0", op);
+        }
+        i += len;
+    }
+    if (!lane && !ops) goto fail;   // nothing to do (err is empty)
+    if (!sized) FAIL("no fixed workgroup size");
+    if (!(o = malloc(nw * 4))) FAIL("out of memory");
+    memcpy(o, w, nw * 4); *out_nw = nw;
+    if (lane && !index) o[lane_dec] = BILocalInvocationIndex;   // the variable itself becomes the index
+    else if (lane) for (size_t i = first_fn; i < nw; i += w[i] >> 16) {   // both are there (two inputs may not name one built-in): each read of the lane ID reads the index
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == OpLoad && len >= 4 && w[i + 3] == lane) { o[i + 3] = index; continue; }
+        for (uint32_t k = 1; k < len; k++) if (w[i + k] == lane && op != OpConstant && op != OpExtInst && op != OpCompositeExtract) FAIL("instruction %u uses the lane ID's variable", op);
+    }
+    free(zero); free(vote);
+    return o;
+fail:
+    free(zero); free(vote); free(o);
+    return NULL;
+#undef FAIL
+}
+
 // vka_spv_gs_claim: a geometry shader that writes memory, made to write it once per primitive. The Adreno 840 runs a geometry shader several times for each primitive (three
 // times for a triangle in and three vertices out, counted with an atomic add per gl_PrimitiveIDIn), each run executing the whole body: whatever the shader writes to memory
 // is written that many times. Donkey Kong Bananza's terrain culling shader 5d537f7630ec3671 added each surviving triangle 3 times to its chunk's indirect draw record and wrote

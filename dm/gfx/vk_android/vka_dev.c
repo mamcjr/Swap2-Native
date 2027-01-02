@@ -299,6 +299,11 @@ static int init_once(void) {
     // compiler keeps vertex-stage stores under IDVS (bifrost_nir_lower_vs_atomics). The driver's switch, read as a driconf option from the environment when the instance
     // is made: set before vkCreateInstance, only PanVK reads it. DM_VK_PANVK_VSTORES=0 (restart): not set (the driver's default); a value the user set is kept
     if (VKA_ENV("DM_VK_PANVK_VSTORES", 1) && !getenv("pan_force_enable_shader_atomics")) setenv("pan_force_enable_shader_atomics", "true", 0);
+    // DanishSalute's PanVK packages (Mali-G1 and G925 class) may start a pass's vertex work before the fragment work ahead of it is done (PANVK_VERTEX_AHEAD, on by default). Its
+    // author saw it show flashes of pure colour in some programs, cause unknown, and turns it off by process name for this runtime's other ports (patch 0078: dev.nxnative.,
+    // dev.eldennative.); ours has another name, so it stayed on. Set before the instance is made; other drivers do not read it. A value the user set is kept.
+    // DM_VK_PANVK_AHEAD=1 (restart): not set
+    if (!VKA_ENV("DM_VK_PANVK_AHEAD", 0) && !getenv("PANVK_VERTEX_AHEAD")) setenv("PANVK_VERTEX_AHEAD", "0", 0);
     const VkAllocationCallbacks *vka_hostmem_callbacks(void);   // DM_VK_HOSTMEM=1: the driver's host memory counted (vka_hostmem.c); NULL otherwise
     VkResult r = vk.vkCreateInstance(&ici, vka_hostmem_callbacks(), &V.inst);
     if (r) { VRED("vkCreateInstance %d", r); return 0; }

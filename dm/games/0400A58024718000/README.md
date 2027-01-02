@@ -72,6 +72,7 @@ POCO F7 Ultra (Adreno 830), Swap2-Turnip, library of Vulkan chain `91ea37beb53d`
 
 ## Found on this game
 
+- [Mesh programs on subgroups smaller than a warp](../../../docs/reference/shaders.md#mesh-programs-on-subgroups-smaller-than-a-warp-android-mali): all 1,399 mesh programs read the lane ID; on a Mali every one drew wrong (fixed 2027-01-02, not yet seen in the game).
 - [Streamed textures magenta for one frame as they sharpen](../../../docs/reference/rendering.md#streamed-textures-magenta-for-one-frame-as-they-sharpen-android) (resolved 2026-12-30): coats, the motorcycle.
 - [NVN2's sample position table is signed from the pixel centre](../../../docs/reference/rendering.md#nvn2s-sample-position-table-is-signed-from-the-pixel-centre-android): 19 pixel shaders of the street scene computed positions half a pixel off.
 - [A loop exit's subgroup block ran for every iteration together](../../../docs/reference/shaders.md#a-loop-exits-subgroup-block-ran-for-every-iteration-together): the full-screen G-buffer pixel shader `e04819c02d6d97c6`. A candidate for the black faces and the vanishing parts below, not yet compared.
