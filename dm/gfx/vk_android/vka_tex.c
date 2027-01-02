@@ -140,7 +140,9 @@ static int fmt_of_slow(int nf, vka_fmt *o) {
 decoded:;
     // A BC format on a GPU without BC textures (Mali, Xclipse): where the GPU has ASTC 4x4 / EAC (ETC2), BC1 / BC3 are transcoded to ASTC 4x4 and BC4 / BC5 to EAC R11 / RG11
     // (2-4x less image memory than decoding to RGBA8 / R8 / RG8; DM_VK_BC_TRANSCODE=0 decodes all BC to uncompressed texels, =2 forces transcode even on GPUs with native BC).
-    // Other BC formats (BC2, BC6H, BC7) or formats whose target lacks support fall back to uncompressed CPU decode (vka_bcdec.h, bc_copy below); the blocks' own layout stays in bpb / bw / bh.
+    // BC7 becomes ASTC 4x4 and unsigned BC6H ASTC 4x4 HDR, fitted again (4x and 8x less than RGBA8 / RGBA16F: Zelda: Ocarina of Time's baked light is some 85 MiB of blocks
+    // in one scene, 500 MiB decoded; DM_VK_BC67_ASTC=0 decodes these two). Without ASTC HDR, BC6H goes into E5B9G9R9. Other BC formats (BC2, signed BC6H) or formats whose
+    // target lacks support fall back to uncompressed CPU decode (vka_bcdec.h, bc_copy below); the blocks' own layout stays in bpb / bw / bh.
     // DM_VK_BC_DECODE=1 (restart, a diagnostic) decodes to uncompressed on a GPU that has BC.
     uint8_t dec = 0, tb = 0, dec_blk = 0;
     { VkFormat to = e.vk; uint8_t t2 = 0; int k = vka_bc_kind(e.vk, &to, &t2);
@@ -150,7 +152,8 @@ decoded:;
       if (k && (force || tx >= 2 || no_bc)) {
           VkFormat tto = VK_FORMAT_UNDEFINED; uint8_t dblk = 0;
           int tk = (!force && tx > 0 && (no_bc || tx >= 2)) ? vka_bc_transcode_kind(e.vk, &tto, &dblk) : 0;
-          const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+          const int fitted = tk == VKA_BC7_ASTC || tk == VKA_BC6U_ASTC; if (fitted && !VKA_ENV("DM_VK_BC67_ASTC", 1)) tk = 0;
+          const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | (fitted ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
           if (tk && (feats(tto) & need) == need && (!e.srgb || (feats(srgb_twin(tto)) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) {
               static _Atomic int told_tx; if (!atomic_exchange(&told_tx, 1))
                   VLOG("BC textures: %s: transcoded on the CPU to ASTC 4x4 / EAC where supported (first: NVN format %#x into VkFormat %d; DM_VK_BC_TRANSCODE=0: uncompressed decode)",
@@ -158,6 +161,7 @@ decoded:;
               if (tk >= VKA_BC4U_EAC) bc_eac_warmup_start_dir(getenv("DM_TEMP"));
               dec = (uint8_t)tk; tb = 0; dec_blk = dblk; e.vk = tto;
           } else {
+              if (tk == VKA_BC6U_ASTC && (feats(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) & need) == need) { k = VKA_BC6U_E5; to = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32; t2 = 4; }   // (no ASTC HDR)
               static _Atomic int told; if (!atomic_exchange(&told, 1))
                   VLOG("BC textures: %s: decoded on the CPU into uncompressed images (first: NVN format %#x into VkFormat %d; 4 to 8 times the blocks' memory)",
                        force ? "DM_VK_BC_DECODE=1" : "this GPU has none", nf, to);
@@ -2045,6 +2049,12 @@ void vka_tex_top_stats(char *b, size_t n) {
         l += (size_t)snprintf(b + l, n - l, "; serial %llu %ux%ux%u, %u layers, %u levels, target %d, format %d: %.1f MiB, %s%s%s%s, %d refs, sampled by %u draws", (unsigned long long)im->serial,
                               im->w, im->h, im->depth, im->layers, im->levels, im->d.target, im->d.format, im->m.size / 1048576.0, im->mode < 4 ? mode[im->mode] : "?",
                               im->gpu_owned ? ", GPU-written" : "", im->m.z ? ", zero-shared" : "", im->superseded ? ", superseded" : "", im->refs, im->nsamp); }
+    // (the block-compressed textures by format, in image memory: what a GPU without BC pays for each, and how it holds them)
+    static const char *const bcn[] = {"BC1", "BC2", "BC3", "BC4", "BC5", "BC6H", "BC7", "ASTC"}; uint64_t bm[8] = {0}; uint32_t bk[8] = {0}; VkFormat bf[8] = {0};
+    for (int i = 0; i < g_nlive; i++) { const vka_img *im = g_live[i]; int f = im->d.format, k = f == 0x41 || f == 0x42 || f == 0x45 || f == 0x46 ? 0 : f == 0x43 || f == 0x47 ? 1 : f == 0x44 || f == 0x48 ? 2 : f == 0x49 || f == 0x4A ? 3
+                                         : f == 0x4B || f == 0x4C ? 4 : f == 0x4F || f == 0x50 ? 5 : f == 0x4D || f == 0x4E ? 6 : im->f.bw > 1 ? 7 : -1;
+        if (k >= 0) { bm[k] += im->m.size; bk[k]++; bf[k] = im->f.vk; } }
+    for (int k = 0; k < 8 && l < n; k++) if (bk[k]) l += (size_t)snprintf(b + l, n - l, "; %s %.0f MiB in %u (VkFormat %d)", bcn[k], bm[k] / 1048576.0, bk[k], bf[k]);
     pthread_mutex_unlock(&g_tmu);
 }
 void vka_tex_big_stats(char *b, size_t n) {
@@ -3079,7 +3089,9 @@ void vka_img_written_at(vka_img *im, int lv, const char *file, int line) {
     }
     pthread_mutex_unlock(&g_tmu);
 }
-void vka_tex_writeback(VkCommandBuffer cb) {
+// fence: the submission being recorded. Not vka_fence_last: the worker may have reserved a later frame's by now, and until that one is done the CPU's writes over the copied
+// bytes would not count (vka_wbfollow.h). From Banana Native f173fa35 (MIT), which has it from Alpine 2.0.1064
+void vka_tex_writeback(VkCommandBuffer cb, uint64_t fence) {
     struct { uint64_t dst, n; } tb_note[64]; int n_tb = 0;
     pthread_mutex_lock(&g_tmu);
     int any = 0;
@@ -3094,7 +3106,7 @@ void vka_tex_writeback(VkCommandBuffer cb) {
             if (!any) { vka_barrier(cb); any = 1; }
             VkBufferImageCopy c = {o, (uint32_t)(row / bpb), h, {im->aspect, 0, 0, 1}, {0, 0, 0}, {im->w, h, 1}};
             vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &c);
-            im->wb_fence = vka_fence_last();   // (the submission this copy is recorded in, as vka_img_written's last_fence: vka_wbfollow.h)
+            im->wb_fence = fence;
             static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VLOG("linear texture serial %llu %ux%u format %#x: the GPU's content copied back into its storage", (unsigned long long)im->serial, im->w, h, im->d.format);
             unref_locked(im);
             continue;
@@ -3117,7 +3129,7 @@ void vka_tex_writeback(VkCommandBuffer cb) {
         vka_barrier(cb);
         if (!gobpack_dispatch(cb, &plan, st.buf, st.off, db, dof)) { unref_locked(im); continue; }
         vka_barrier(cb);
-        im->wb_fence = vka_fence_last();
+        im->wb_fence = fence;
         im->wb_tiled = 1;
         if (VKA_ENV("DM_VK_TEX_TRACK", 1)) {
             if (!im->span) im->span = nvn_dirty_span(im->mem, im->L.size);
@@ -3488,7 +3500,8 @@ void vka_tex_pfb_blind(void) {
     VRED("texture pool reads: a library module's pool reads cannot be reported: every registered texture's image is made and kept again from now on (as before the feedback; "
          "memory as then). DM_VK_POOL_FB_BLIND_EAGER=0 keeps the feedback alone (a texture only that module reads through the pool then reads 0)");
 }
-void vka_tex_pfb_draw(void) { if (atomic_load_explicit(&g_pfb, memory_order_relaxed) > 0) atomic_store_explicit(&g_pfb_any, 1, memory_order_relaxed); }
+static void fb_pool_read(void);
+void vka_tex_pfb_draw(void) { fb_pool_read(); if (atomic_load_explicit(&g_pfb, memory_order_relaxed) > 0) atomic_store_explicit(&g_pfb_any, 1, memory_order_relaxed); }
 void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence) {
     if (!cb || atomic_load(&g_pfb) <= 0 || !atomic_exchange(&g_pfb_any, 0)) return;
     pthread_mutex_lock(&g_tmu);
@@ -3834,7 +3847,17 @@ static VkComponentSwizzle swz1(int n) { return n >= 0 && n <= 5 ? (VkComponentSw
 // g_rp_open: a pass is open in the recording command buffer (rp_begin passes its attachments, vka_rp_end NULL; a pass of no attachments is open too), which
 // img_storage_upgrade's copy may not run inside
 static vka_img *g_fb_im[9]; static uint32_t g_fb_lv[9]; static int g_nfb;   // (g_rp_open: declared at img_relist)
-void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n) { g_rp_open = ims != NULL; g_nfb = n > 9 ? 9 : n; for (int i = 0; i < g_nfb; i++) { g_fb_im[i] = ims[i]; g_fb_lv[i] = levels[i]; } }
+// Which of them the pass's draws sampled, and which of those before a game barrier taken inside the pass (vka_rp_game_barrier): a colour clear of such a level ends the pass
+// first (vka_rp_clear). A new set starts empty; asked with a part of the set (vka_draw.c dfeed_sampled) the marks are put back by vka_tex_fb_reads
+static vkfb_reads g_fb_reads;
+vkfb_reads vka_tex_fb_reads(const vkfb_reads *set) { vkfb_reads r = g_fb_reads; if (set) g_fb_reads = *set; return r; }
+static void fb_pool_read(void) { vkfb_pool(&g_fb_reads, (unsigned)g_nfb); }   // (a shader that picks its textures itself may read any of them)
+void vka_tex_order_reads(void) { vkfb_order(&g_fb_reads); }
+int vka_tex_ordered_read(const vka_img *im, uint32_t level) {
+    for (int i = 0; i < g_nfb; i++) if ((g_fb_reads.ordered >> i & 1) && g_fb_im[i] == im && g_fb_lv[i] == level) return 1;
+    return 0;
+}
+void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n) { g_fb_reads = (vkfb_reads){0}; g_rp_open = ims != NULL; g_nfb = n > 9 ? 9 : n; for (int i = 0; i < g_nfb; i++) { g_fb_im[i] = ims[i]; g_fb_lv[i] = levels[i]; } }
 // A mip-chain pass whose sampler pins one level samples that level alone (nxnative's fb_pinned_level, nvn_mtl.m; "Upsample pass reading the level above the one it renders" in
 // docs/reference/rendering.md). The cut above assumes the pass downsamples. An upsample pass renders level n and reads level n + 1, chosen by its sampler's LOD clamp
 // (n + 1..n + 1); in the view of the levels below n Vulkan clamps that read to level n - 1, a sharper level, and the chain adds it back up: Breath of the Wild's Sheikah glow came
@@ -3908,6 +3931,7 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
         uint32_t ol0 = l0, onl = nl;
         if (pin == -2) pin = fb_pin_of(t_view_sid);   // (once a view, and only for a pass's own target)
         int how = fb_view_levels(&l0, &nl, g_fb_lv[i], pin);
+        vkfb_sample(&g_fb_reads, (unsigned)i, g_fb_lv[i], l0, nl);
         if (how == 1) { static _Atomic int n; if (!atomic_exchange(&n, 1)) VLOG("a pass samples the texture it renders (serial %llu level %u) through levels %u+%u, its sampler pinned to level %u: sampled through that level alone", (unsigned long long)im->serial, g_fb_lv[i], ol0, onl, l0); }
         if (how == 2) { static _Atomic int n; if (!atomic_exchange(&n, 1)) VLOG("a pass samples the texture it renders (serial %llu level %u) through levels %u+%u: sampled through the levels below it", (unsigned long long)im->serial, g_fb_lv[i], ol0, onl); }
     }

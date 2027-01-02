@@ -77,6 +77,7 @@ typedef struct thr {
     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
     uint64_t yrun_svc, yrun_t0, yrun_sigs[4], poll_ret;   // Current run of yields: nsvc of the last yield, when the run began, and the distinct caller's x19–x28 (hashed) of its last four yields, newest first (yrun_match) (a run lasts while no other SVC comes between two yields and those registers match one of those, thr_yield); when the last yield or short timed-out wait returned (poll_wait_begin)
+    const void *mq_q; uint64_t mq_lr, mq_svc, mq_t0, mq_ret; uint32_t mq_run;   // the current run of empty message queue polls (dm_mq_poll): queue, caller, nsvc, start, last return, length
     unsigned yrun_nsig;                       // how many of yrun_sigs are set
     uint64_t yrun_t0_y, ychk_ns; int ychk_idle;   // yrun_t0 when thr_yield began the run (not a short timed wait or a zero-timeout poll); when yield_others_idle last looked and what it found
     _Atomic uint64_t ypoll_until;   // this thread waits in a run of yields (or a spin gate, or zero-timeout polls) until about then: yield_others_idle does not count it as busy
@@ -1120,6 +1121,22 @@ static void poll_wait_end(int64_t ns, int64_t r, const uint64_t *regs, uint64_t 
     if (bo) { me->nyield++; backoff_sleep(me, bo); }   // counted as a yield that backed off (the power line)
     me->poll_ret = now_ns();
     atomic_store_explicit(&me->ypoll_until, me->poll_ret - me->yrun_t0 >= YIELD_IDLE_NS ? me->poll_ret + SPIN_GAP_NS : 0, memory_order_relaxed);   // a waiting poll is not busy (yield_others_idle)
+}
+// Empty message queue polls. nn::os::TryReceive[Light]MessageQueue answers an empty queue inside the SDK, without an SVC, so a thread that polls one in a loop (sead's
+// DelegateThread in its non-blocking mode: Drag x Drive's game::ControllerModule, 992 ms of CPU a second) passes none of the waits above. 64 empty polls in a row of one queue
+// from one call site, with no SVC and under SPIN_GAP_NS between two, are such a wait: from there it backs off as a run of yields does (yield_backoff_ns, DM_YIELD_BACKOFF).
+// A message, another queue or caller, or an SVC begins again. From nxnative e6854355 in Banana Native 8011e0e1's form (MIT)
+#define MQ_POLL_MIN 64
+void dm_mq_poll(const void *q, uint64_t lr, int got) {
+    thr_t *me = pthread_getspecific(g_keythr); if (!me || !g_bo_cap) return;
+    if (got) { me->mq_run = 0; return; }
+    if (!me->mq_run || me->mq_q != q || me->mq_lr != lr || me->mq_svc != me->nsvc) { me->mq_q = q; me->mq_lr = lr; me->mq_svc = me->nsvc; me->mq_run = 1; return; }
+    if (me->mq_run < MQ_POLL_MIN) { if (++me->mq_run == MQ_POLL_MIN) me->mq_t0 = me->mq_ret = now_ns(); return; }   // (no clock read before)
+    uint64_t now = now_ns();
+    if (now < me->mq_ret || now - me->mq_ret > SPIN_GAP_NS) { me->mq_run = 1; return; }   // work came in between
+    uint64_t bo = dm_detclock_enabled() ? 0 : yield_backoff_ns(now - me->mq_t0);
+    if (bo) { me->nyield++; backoff_sleep(me, bo); now = now_ns(); }
+    me->mq_ret = now;
 }
 // The threads that yielded or passed through spin waits most since the last call (the power line every 300 frames, hle_nvn.c): "handle name N (back-off sleeps M)", at most two,
 // N the yields (spin wait passes that yielded among them), with the spin wait passes and the last one's site ("; spin passes K, last at main+0x…")

@@ -18,6 +18,7 @@
 #include "nvn_pace.h"
 #include "nvn_fstep.h"
 #include "nvn_timestamp.h"
+#include "nvn_dlss_range.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"
 #if PLAT_APPLE
@@ -3368,15 +3369,31 @@ NVN_NOPROTO(nvnDlssNetworkBuilderSetMaxEvaluationEntries, void, dlss_builder_t *
 NVN_NOPROTO(nvnDlssNetworkBuilderSetTextureIDs, void, dlss_builder_t *b, const void *pool, const int *ids, int n) { (void)b; (void)pool; (void)ids; (void)n; }
 NVN_NOPROTO(nvnDlssNetworkBuilderSetStorage, void, dlss_builder_t *b, void *mem, size_t n) { (void)b; (void)mem; (void)n; }
 NVN_NOPROTO(nvnDlssNetworkBuilderGetStorageSize, size_t, const dlss_builder_t *b) { (void)b; return 0x1000; }   // the stand-in keeps its memory on the host's side; a page, for a game that allocates what it is told
-// The argument order is NGX's NGX_DLSS_GET_OPTIMAL_SETTINGS: optimal, largest and smallest input, sharpness (the game stores them so at main+0x1913cfc). One input size per method: no dynamic range
-NVN_NOPROTO(nvnDlssNetworkBuilderGetOptimalSettings, NVNboolean, const dlss_builder_t *b, int *ow, int *oh, int *maxw, int *maxh, int *minw, int *minh, float *sharp) {
-    int f = dlss_factor(b->method), w = dlss_ceil_div(b->w, f), h = dlss_ceil_div(b->h, f);
-    if (ow) *ow = w;
-    if (oh) *oh = h;
-    if (maxw) *maxw = w;
-    if (maxh) *maxh = h;
-    if (minw) *minw = w;
-    if (minh) *minh = h;
+// The input sizes: the optimal one (the output over the method's factor), the smallest and the largest the game may render at, then sharpness. The order of the two bounds is the
+// one games read: Xenoblade Chronicles 3 evaluates only while the fields it filled from arguments 3 / 4 <= the input <= those from 5 / 6 (main+0xfbec70; NGX on a PC lists its
+// maximum first). One size, the optimal one, unless the profile's dlss_input_range (or DM_NVN_DLSS_RANGE=<lower>,<upper>; 0: none) gives a range (nvn_dlss_range.h): a game whose
+// render size is another one (Xenoblade Chronicles 3: 1024x576 into 1536x864) never evaluated, and a game's own dynamic resolution had nowhere to go. From Banana Native 33fd93a4 (MIT)
+static void dlss_range(int *lo, int *up) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static int l = -1, u;
+    pthread_mutex_lock(&mu);
+    if (l < 0) {
+        l = DM_GAME_DLSS_LOWER_DIV; u = DM_GAME_DLSS_UPPER_DIV;
+        const char *e = getenv("DM_NVN_DLSS_RANGE");
+        if (e && *e && !nvn_dlss_range_env(e, &l, &u)) LOG("[RED] DM_NVN_DLSS_RANGE=%s is not <lower>,<upper> with 1 <= upper <= lower <= 16, nor 0: ignored", e);
+    }
+    *lo = l; *up = u;
+    pthread_mutex_unlock(&mu);
+}
+NVN_NOPROTO(nvnDlssNetworkBuilderGetOptimalSettings, NVNboolean, const dlss_builder_t *b, int *ow, int *oh, int *minw, int *minh, int *maxw, int *maxh, float *sharp) {
+    int lo, up; dlss_range(&lo, &up);
+    nvn_dlss_sizes s = nvn_dlss_sizes_of(b->w, b->h, dlss_factor(b->method), lo, up);
+    if (lo) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) LOG("[nvn] DLSS input range for %dx%d, method %d: %dx%d to %dx%d, optimal %dx%d (dlss_input_range %d %d)", b->w, b->h, b->method, s.lo_w, s.lo_h, s.hi_w, s.hi_h, s.opt_w, s.opt_h, lo, up); }   // (the first 8 questions)
+    if (ow) *ow = s.opt_w;
+    if (oh) *oh = s.opt_h;
+    if (minw) *minw = s.lo_w;
+    if (minh) *minh = s.lo_h;
+    if (maxw) *maxw = s.hi_w;
+    if (maxh) *maxh = s.hi_h;
     if (sharp) *sharp = 0;
     return 1;
 }

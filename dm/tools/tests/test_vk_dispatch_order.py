@@ -71,7 +71,7 @@ class Exec(unittest.TestCase):
     def test_sub_commit_settles(self):
         f = body(self.e, 'static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {')
         self.assertLess(f.index('vka_rp_end();'), f.index('vka_disp_settle(g_cb);'))
-        self.assertLess(f.index('vka_disp_settle(g_cb);'), f.index('vka_tex_writeback(g_cb);'))
+        self.assertLess(f.index('vka_disp_settle(g_cb);'), f.index('vka_tex_writeback(g_cb, fence);'))
 
     def test_chunk(self):
         f = body(self.e, 'static void chunk(void) {')

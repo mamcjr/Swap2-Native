@@ -9,6 +9,10 @@
 // the image allocator (vka_imgmem.c).
 // Pokemon Pokopia's compute 9b2f28c9920548aa reads its two RGBA32F tables (1024 and 64 texels) this way; without it they read as unbound, zeros.
 // Not done: a buffer texture bound as a storage image (its writes would have to go back to the memory); it stays unbound, as before (stage_writes logs it).
+// In place (DM_VK_TBUF_DIRECT=1, off by default: not measured yet): a table of one row at an address the driver takes for a linear image gets that image over the guest memory
+// itself: no copy, no hash, no break in the pass, and the shader reads what the memory holds when it runs. Only one row (at most 16,384 texels), whose width is the table's length, so
+// a read past its end is out of the image's bounds and gives zero as in a copy; the others are copied as before. The idea is Asterwake's (46bec33a), which also shifts the shader's
+// reads to take any address; the code is not
 // DM_VK_TBUF_IMG=0 (live): no copies, such bindings read as unbound, as before
 #if defined(__ANDROID__)
 #include "vka.h"
@@ -19,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+int nvn_sparse_addr(uint64_t a) __attribute__((weak));   // a is in a virtual pool's range, which the CPU cannot read at its guest address
 uint64_t vka_frame(void);
 enum { ROW = 16384 };
 
@@ -39,7 +44,7 @@ static int shape(uint8_t dim, int *is2d) {
 }
 int vka_tbuf_img_on(void) { return VKA_ENV("DM_VK_TBUF_IMG", 1) != 0; }
 
-typedef struct { uint64_t addr, bytes, last, copied_frame; uint32_t elems, w, h; VkFormat f; int is2d, laid, dirty, copied, ok; uint64_t chk; tbs_t s; VkImage img; vka_imem m; VkImageView v; } timg;   // chk: the frame of the last check + 1, ok: its answer (unchanged)
+typedef struct { uint64_t addr, bytes, last, copied_frame; uint32_t elems, w, h; VkFormat f; int is2d, laid, dirty, copied, ok; uint64_t seg, chk; tbs_t s; VkImage img; vka_imem m; VkImageView v; } timg;   // seg: the placed segment it lies in (vka_addr_mem; 0: an image of its own, copied); chk: the frame of the last check + 1, ok: its answer (unchanged)
 // The images, packed in the index's order (vka_tbuf_index.h: found by a hash, up to 4,096, the idle ones going first); g_ni mirrors the count for vka_tbuf_wrote's
 // lock-free early out
 static timg g_i[TBI_MAX]; static tbi_t g_x; static _Atomic int g_ni;
@@ -67,6 +72,32 @@ static void img_retire(void *ctx, int i) { (void)ctx; retire_img(&g_i[i]); }   /
 static void img_move(void *ctx, int to, int from) { (void)ctx; g_i[to] = g_i[from]; }
 // DM_VK_TBUF_IMAGES (live, default 4096, 1 to 4096): the most images of buffer textures kept
 static int img_max(void) { return (int)VKA_ENV("DM_VK_TBUF_IMAGES", TBI_MAX); }
+static int direct_on(void) {
+    static int on = -1; if (on < 0) on = V.driver_id == VK_DRIVER_ID_MESA_TURNIP && VKA_ENV("DM_VK_TBUF_DIRECT", 0) != 0;
+    return on;
+}
+static uint64_t direct_seg(const tb_t *t) { VkDeviceMemory m; VkDeviceSize o, r; return vka_addr_mem(t->addr, t->bytes, &m, &o, &r); }
+// x's image over the guest memory; 0 = it cannot be (nothing made)
+static int direct_make(timg *x, const tb_t *t) {
+    VkDeviceMemory mem; VkDeviceSize off, room; uint64_t seg;
+    if (!direct_on() || !x->is2d || x->h != 1 || (nvn_sparse_addr && nvn_sparse_addr(t->addr)) || !(seg = vka_addr_mem(t->addr, t->bytes, &mem, &off, &room))) return 0;
+    VkImageFormatProperties ip;
+    if (vk.vkGetPhysicalDeviceImageFormatProperties(V.pd, t->f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_SAMPLED_BIT, 0, &ip) || ip.maxExtent.width < x->w) return 0;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = t->f, .extent = {x->w, 1, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_LINEAR, .usage = VK_IMAGE_USAGE_SAMPLED_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED};
+    VkImage img = VK_NULL_HANDLE; VkImageView v = VK_NULL_HANDLE;
+    if (vk.vkCreateImage(V.dev, &ci, NULL, &img)) return 0;
+    VkMemoryRequirements mr; vk.vkGetImageMemoryRequirements(V.dev, img, &mr);
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = t->f, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!(mr.memoryTypeBits >> V.guest_type & 1) || off % mr.alignment || mr.size > room || vk.vkBindImageMemory(V.dev, img, mem, off) || vk.vkCreateImageView(V.dev, &vi, NULL, &v)) {
+        static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VLOG("buffer texture at %#llx (%u elements): not read in place (offset %#llx, alignment %#llx, %llu of %llu bytes, types %#x): copied", (unsigned long long)t->addr, t->elems,
+                                                                  (unsigned long long)off, (unsigned long long)mr.alignment, (unsigned long long)mr.size, (unsigned long long)room, mr.memoryTypeBits);
+        vk.vkDestroyImage(V.dev, img, NULL); return 0;
+    }
+    x->img = img; x->v = v; x->seg = seg;
+    static _Atomic int k; if (!atomic_fetch_add(&k, 1)) VLOG("buffer textures: read in place where their address allows it (DM_VK_TBUF_DIRECT; alignment %#llx)", (unsigned long long)mr.alignment);
+    return 1;
+}
 static timg *img_make(int id, const tb_t *t, int is2d) {   // (g_mu held)
     uint32_t w, h;
     if (is2d) {
@@ -83,17 +114,18 @@ static timg *img_make(int id, const tb_t *t, int is2d) {   // (g_mu held)
     VkResult r = vk.vkGetPhysicalDeviceImageFormatProperties(V.pd, t->f, it, VK_IMAGE_TILING_OPTIMAL, u, 0, &ip);
     timg x; memset(&x, 0, sizeof x);
     x.addr = t->addr; x.bytes = t->bytes; x.elems = t->elems; x.w = w; x.h = h; x.f = t->f; x.is2d = is2d;
-    if (!r) {
+    int direct = direct_make(&x, t); if (direct) r = VK_SUCCESS;
+    if (!r && !direct) {
         VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = it, .format = t->f, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = u, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
         r = vk.vkCreateImage(V.dev, &ci, NULL, &x.img);
     }
-    if (!r) {
+    if (!r && !direct) {
         VkMemoryRequirements mr; vk.vkGetImageMemoryRequirements(V.dev, x.img, &mr);
         uint32_t ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0); if (ty == UINT32_MAX) ty = vka_mem_type(mr.memoryTypeBits, 0, 0);
         r = ty == UINT32_MAX ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vka_imem_bind(x.img, ty, &mr, &x.m);
     }
-    if (!r) {
+    if (!r && !direct) {
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = x.img, .viewType = is2d ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_1D, .format = t->f,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         r = vk.vkCreateImageView(V.dev, &vi, NULL, &x.v);
@@ -114,7 +146,6 @@ static timg *img_make(int id, const tb_t *t, int is2d) {   // (g_mu held)
 // The image's copy still holds what its memory does (tbs_check), asked once a frame. The CPU reads the memory at its guest address, so only a table of up to TBS_BYTES in one placed
 // segment is looked at, not one in a virtual pool. An Unreal Engine 5 scene's draws read their meshes' tangents, texture coordinates and colours this way: Yoshi and the Mysterious Book's
 // first scene has 247 tables, 1.3 MB, in 342 draws of one view, and copying each at its first use broke the pass 191 times a frame
-int nvn_sparse_addr(uint64_t a) __attribute__((weak));   // a is in a virtual pool's range, which the CPU cannot read at its guest address
 static uint64_t g_n_same, g_n_copy;   // (g_mu)
 static uint64_t mem_hash(const uint8_t *p, uint64_t n) { uint64_t h = 1469598103934665603ull, v, i = 0; for (; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); h = (h ^ v) * 1099511628211ull; h ^= h >> 32; } for (; i < n; i++) h = (h ^ p[i]) * 1099511628211ull; return h; }
 static int unchanged(timg *x, const tb_t *t, uint64_t fr) {   // (g_mu held)
@@ -132,7 +163,7 @@ int vka_tbuf_img_pending(int id, uint8_t dim, VkFormat f) {
     if (!vka_tbuf_img_on() || !shape(dim, &is2d) || !tb_of(id, f, &t)) return 0;
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d);
-    int p = !x || !x->copied || x->dirty || (x->copied_frame != vka_frame() && !unchanged(x, &t, vka_frame()));
+    int p = x && x->seg ? !x->copied || x->seg != direct_seg(&t) : !x || !x->copied || x->dirty || (x->copied_frame != vka_frame() && !unchanged(x, &t, vka_frame()));
     pthread_mutex_unlock(&g_mu);
     return p;
 }
@@ -152,7 +183,20 @@ void vka_tbuf_img_refresh(int id, uint8_t dim, VkFormat f, VkCommandBuffer cb) {
     if (!shape(dim, &is2d)) { VRED_ONCE("buffer texture ID %d read as an image of shape %#x (not 1D or 2D): it reads as unbound", id, dim); return; }
     uint64_t fr = vka_frame();
     pthread_mutex_lock(&g_mu);
-    timg *x = img_find(&t, is2d); if (!x) x = img_make(id, &t, is2d);
+    timg *x = img_find(&t, is2d);
+    if (x && x->seg && x->seg != direct_seg(&t)) { tbi_remove(&g_x, (int)(x - g_i), img_retire, img_move, NULL); atomic_store(&g_ni, g_x.n); x = NULL; }   // (its pool was given back and placed again)
+    if (!x) x = img_make(id, &t, is2d);
+    if (x && x->seg) {   // in place: only its layout, once; the work recorded before is ordered by the game's own barriers
+        if (!x->copied) {
+            VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+                                      .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img,
+                                      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            x->copied = x->laid = 1; x->copied_frame = fr;
+            static uint64_t nd; nd++; if (!(nd & (nd - 1))) VLOG("buffer textures: %llu read in place so far", (unsigned long long)nd);
+        }
+        x->last = g_x.last[x - g_i] = fr; pthread_mutex_unlock(&g_mu); return;
+    }
     if (!x || (x->copied && !x->dirty && (x->copied_frame == fr || unchanged(x, &t, fr)))) { pthread_mutex_unlock(&g_mu); return; }
     uint64_t n = is2d ? t.elems : x->w, bytes = n * t.texel;
     // The pieces of placed guest memory the buffer's bytes are in: usually one segment; a buffer the game assembled in a virtual pool from separate physical pools (each
@@ -178,6 +222,8 @@ void vka_tbuf_img_refresh(int id, uint8_t dim, VkFormat f, VkCommandBuffer cb) {
     static uint64_t said; g_n_copy++;
     if (fr >= said + 1800) { said = fr; VLOG("buffer textures: %llu copies into images, %llu tables found unchanged since their last copy, one check a frame (%d images, frame %llu)", (unsigned long long)g_n_copy, (unsigned long long)g_n_same, g_x.n, (unsigned long long)fr); }
     vka_barrier(cb);   // the work recorded before (stores into the memory) before the copy reads it
+    // The texels after the table's end in its last row, which no copy writes: zeros from the start, as a read past a buffer texture's end gives (Banana Native c6a81d55, MIT)
+    int tail = !x->laid && is2d && x->h > 1 && t.elems % ROW;
     if (!x->laid) {
         VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                                   .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img,
@@ -185,7 +231,7 @@ void vka_tbuf_img_refresh(int id, uint8_t dim, VkFormat f, VkCommandBuffer cb) {
         vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         x->laid = 1;
     }
-    if (holes) {   // zeros where the pool maps nothing (and whatever an earlier copy left there cleared)
+    if (holes || tail) {   // zeros where the pool maps nothing (and whatever an earlier copy left there cleared)
         VkClearColorValue z; memset(&z, 0, sizeof z); VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vk.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
         vka_barrier(cb);

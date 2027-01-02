@@ -316,6 +316,175 @@ fail:
 #undef FAIL
 }
 
+// vka_spv_subgroup_warp: a task or mesh program's compute form (DMSH_VK_MOD_MESH_COMPUTE: one workgroup of up to 32 invocations is one Maxwell warp) on a device whose
+// compute subgroups are smaller than the warp (Mali: 16 lanes). The translator's lane ID is SubgroupLocalInvocationId, which there counts 0-15 twice in a workgroup: two
+// lanes work on each vertex and the upper half of every output is never written. Run as one-invocation subgroups (vka_spv_subgroup_single) every lane is lane 0. The lane
+// ID is the invocation's place in the workgroup, so it is read from LocalInvocationIndex: exact, and no driver rule about how subgroups fill a workgroup is needed. A lane
+// mask's word is computed from it.
+// What is left are the ballots. One used only as a vote (its words compared with 0: "does any lane need this?") decides between a long path and a shorter one that gives
+// each lane that takes it the same result, and is as right for 16 lanes as for a warp with 16 of its lanes off: kept as built, over the device's subgroup. Every ballot of
+// Resident Evil Requiem's 1,399 mesh programs but one's is such a vote; FINAL FANTASY VII REBIRTH's 3,410 have none. A ballot whose lanes are counted or ranked (a mesh
+// program's compaction: how many lanes below mine keep their vertex) needs all 32: the lanes put their bits together in a word of workgroup memory between two barriers.
+// Every lane must come by there, so this is done only outside every selection and loop, before any return from inside one, in a function called once, from such a place, up to main.
+// Elsewhere, and for a shuffle or another subgroup built-in: refused (err says which), the caller falls back. Returns the module (malloc'd, *out_nw words; the caller
+// frees it), NULL with err empty when it uses no subgroup built-in or operation, NULL with err set when refused. *gathered: ballots put together
+static uint32_t warp_root(uint32_t *par, uint32_t x) { while (par[x] != x) x = par[x] = par[par[x]]; return x; }
+uint32_t *vka_spv_subgroup_warp(const uint32_t *w, size_t nw, size_t *out_nw, int *gathered, char *err, size_t errn) {
+#define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+#define PUT(...) do { const uint32_t x_[] = {__VA_ARGS__}; if (!put_n(&o, x_, sizeof x_ / 4)) FAIL("out of memory"); } while (0)
+    enum { BILocalInvocationIndex = 29, BISubgroupIdLast = 40, ModeLocalSize = 17, OpExecutionMode = 16, OpFunctionEnd = 56, OpFunctionCall = 57, OpConstantNull = 46, OpCompositeExtract = 81,
+           OpISub = 130, OpIEqual = 170, OpINotEqual = 171, OpShiftLeftLogical = 196, OpControlBarrier = 224, OpAtomicStore = 228, OpAtomicOr = 241, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249,
+           OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturnValue = 254, SCWorkgroup = 4 };
+    if (errn) err[0] = 0;
+    *gathered = 0;
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3], nb = bound, lane = 0, index = 0, t_u32 = 0, p_wg = 0, main_fn = 0; size_t lane_dec = 0, first_fn = nw; int ops = 0, sized = 0, masks = 0;
+    vec_t o = {0};
+    // zero[id]: a constant 0; cval[id]: a 32-bit constant + 1; bi[id]: a lane mask's built-in, or of a chain into one: 1 + its component; par[id]: a ballot's words or a value
+    // made only of them, in one set (union-find) with the ballots they came from; count[root]: the set's lanes are counted. Per block: fn_of, next (the block that every lane
+    // reaches after it: its merge block, or its one successor), top (its place in the row of blocks every lane comes by; 0 inside a
+    // selection or loop). Per function: entry block, calls, where the last call is, early (the place in that row of the first selection or loop that may return)
+    uint32_t *mem = calloc((size_t)bound * 11, 4);
+    if (!mem) FAIL("out of memory");
+    uint32_t *zero = mem, *cval = mem + bound, *bi = mem + 2 * (size_t)bound, *par = mem + 3 * (size_t)bound, *count = mem + 4 * (size_t)bound, *fn_of = mem + 5 * (size_t)bound,
+             *next = mem + 6 * (size_t)bound, *top = mem + 7 * (size_t)bound, *entry = mem + 8 * (size_t)bound, *calls = mem + 9 * (size_t)bound, *call_at = mem + 10 * (size_t)bound;
+    uint32_t fn = 0, blk = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *a = w + i;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (len > 2 && (op == OpFunction || op == OpLoad || op == OpConstant || op == OpFunctionCall || op == OpAccessChain || op == OpInBoundsAccessChain || (op >= OpGNUElect && op <= OpGNUQuadSwap)) && a[2] >= bound) FAIL("bad id");
+        if (op == OpEntryPoint && len >= 3) { if (main_fn) FAIL("more than one entry point"); main_fn = a[2]; }
+        else if (op == OpTypeInt && len >= 4 && a[2] == 32 && !a[3]) t_u32 = a[1];
+        else if (op == OpTypePointer && len >= 4 && a[2] == SCWorkgroup && a[3] == t_u32 && t_u32) p_wg = a[1];
+        else if (op == OpDecorate && len >= 4 && a[2] == DecBuiltIn && a[1] < bound) {
+            if (a[3] == BISubgroupLocalInvocationId) { lane = a[1]; lane_dec = i + 3; }
+            else if (a[3] == BILocalInvocationIndex) index = a[1];
+            else if (a[3] >= BISubgroupSize && a[3] <= BISubgroupIdLast) FAIL("it reads subgroup built-in %u", a[3]);
+            else if (a[3] >= BIEq && a[3] <= BILt) bi[a[1]] = a[3];
+        }
+        else if (op == OpExecutionMode && len >= 6 && a[2] == ModeLocalSize) {
+            if ((uint64_t)a[3] * a[4] * a[5] > 32) FAIL("a workgroup of %ux%ux%u, more than one warp", a[3], a[4], a[5]);
+            sized = 1;
+        }
+        else if (op == OpConstant && len == 4) { zero[a[2]] = !a[3]; cval[a[2]] = a[3] + 1; }
+        else if (op == OpConstantNull && len == 3 && a[2] < bound) zero[a[2]] = 1;
+        else if (op == OpFunction) { if (first_fn == nw) first_fn = i; fn = a[2]; blk = 0; }
+        else if (op == OpLabel && len == 2 && a[1] < bound) { blk = a[1]; fn_of[blk] = fn; if (!entry[fn]) entry[fn] = blk; }
+        else if ((op == OpSelectionMerge || op == OpLoopMerge) && blk) next[blk] = a[1];
+        else if (op == OpBranch && blk && !next[blk]) next[blk] = a[1];
+        else if (op == OpFunctionCall && len >= 4 && a[3] < bound) { calls[a[3]]++; call_at[a[3]] = blk; }
+        else if (op >= OpGNUElect && op <= OpGNUQuadSwap) {
+            if (op != OpGNUAll && op != OpGNUAny && op != OpGNUBallot) FAIL("subgroup instruction %u works on the whole warp", op);
+            ops = 1; if (op == OpGNUBallot) { if (len != 5) FAIL("a ballot of %u words", len); par[a[2]] = a[2]; }
+        }
+        else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && a[3] < bound && bi[a[3]] >= BIEq) {
+            if (len != 5 || a[4] >= bound || !cval[a[4]] || cval[a[4]] > 4) FAIL("an access chain into a lane mask with a non-constant index");
+            masks = 1;
+        }
+        else if (op == OpLoad && len >= 4 && a[3] < bound && bi[a[3]]) FAIL("a whole lane mask is read");
+        i += len;
+    }
+    if (!lane && !ops && !masks) goto fail;   // nothing to do (err is empty)
+    if (!sized) FAIL("no fixed workgroup size");
+    // Where each ballot's words go, until nothing changes (a phi may come before what it takes)
+    for (int again = ops; again;) {
+        again = 0;
+        for (size_t i = first_fn; i < nw; i += w[i] >> 16) {
+            uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *a = w + i;
+            for (uint32_t k = 1; k < len; k++) {
+                if (a[k] >= bound || !par[a[k]] || (k == 2 && par[a[k]] && (op == OpGNUBallot || op == OpCompositeExtract || op == OpSelect || op == OpBitcast || op == OpCopyObject))) continue;   // (its own result)
+                uint32_t r = warp_root(par, a[k]);
+                if ((op == OpCompositeExtract && k == 3) || (op == OpSelect && k >= 4) || ((op == OpBitcast || op == OpCopyObject) && k == 3)) {
+                    if (a[2] >= bound) FAIL("bad id");
+                    if (!par[a[2]]) { par[a[2]] = r; again = 1; }
+                    else { uint32_t q = warp_root(par, a[2]); if (q != r) { par[q] = r; count[r] |= count[q]; again = 1; } }
+                }
+                else if (op == OpCompositeExtract || ((op == OpIEqual || op == OpINotEqual) && len == 5 && a[k == 3 ? 4 : 3] < bound && zero[a[k == 3 ? 4 : 3]])) continue;
+                else if (!count[r]) count[r] = again = 1;
+            }
+        }
+    }
+    int ng = 0;
+    for (size_t i = first_fn; i < nw; i += w[i] >> 16) if ((w[i] & 0xffff) == OpGNUBallot && count[warp_root(par, w[i + 2])]) ng++;
+    if (ng) {   // the blocks every lane of the workgroup comes by, and the functions
+        if (!t_u32) FAIL("no 32-bit unsigned type");
+        for (uint32_t f = 1; f < bound; f++) for (uint32_t b = entry[f], n = 1; b && b < bound && !top[b]; b = next[b]) top[b] = n++;   // its place in the function's row of such blocks
+        uint32_t *early = entry, *off = next; memset(early, 0, (size_t)bound * 4); memset(off, 0, (size_t)bound * 4);   // (both done with) off[other block]: the first of the row it is reached from
+        for (int again = 1; again;) {
+            again = 0;
+            for (size_t i = first_fn; i < nw; i += w[i] >> 16) {
+                uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *a = w + i;
+                if (op == OpLabel) { blk = a[1]; continue; }
+                uint32_t from = blk < bound ? top[blk] ? top[blk] : off[blk] : 0; if (!from) continue;
+                if (op >= OpKill && op <= OpReturnValue && !top[blk] && (!early[fn_of[blk]] || early[fn_of[blk]] > from)) early[fn_of[blk]] = from;
+                if (op == OpBranch || op == OpBranchConditional || op == OpSwitch) for (uint32_t k = op == OpBranch ? 1 : 2; k < len; k += op == OpSwitch ? 2 : 1)
+                    if (a[k] < bound && fn_of[a[k]] && !top[a[k]] && (!off[a[k]] || off[a[k]] > from)) { off[a[k]] = from; again = 1; }
+            }
+        }
+        for (size_t i = first_fn; i < nw; i += w[i] >> 16) {
+            uint32_t op = w[i] & 0xffff;
+            if (op == OpLabel) blk = w[i + 1];
+            if (op != OpGNUBallot || !count[warp_root(par, w[i + 2])]) continue;
+            for (uint32_t b = blk, n = 0;; b = call_at[fn_of[b]]) {
+                if (!b || b >= bound || !top[b] || (early[fn_of[b]] && early[fn_of[b]] < top[b]) || n++ > 64) FAIL("a ballot's lanes are counted where not every lane comes by");
+                if (fn_of[b] == main_fn) break;
+                if (calls[fn_of[b]] != 1) FAIL("a ballot's lanes are counted in a function called %u times", calls[fn_of[b]]);
+            }
+        }
+    }
+    uint32_t li = index ? index : lane;   // the input that is the index from here on
+    if (!li) FAIL("a lane mask or a counted ballot and no lane ID");
+    uint32_t mk_p = ng && !p_wg ? nb++ : 0, c0 = nb++, c1 = nb++, c2 = nb++, csem = nb++, var0 = nb; if (mk_p) p_wg = mk_p;
+    nb += (uint32_t)ng;
+    int emit = ng || masks, g = 0; uint32_t last_pred = 0, last_word = 0;
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    for (size_t i = 5; i < nw; i += w[i] >> 16) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *a = w + i;
+        if (i == first_fn && emit) {
+            if (mk_p) PUT(4u << 16 | OpTypePointer, mk_p, SCWorkgroup, t_u32);
+            PUT(4u << 16 | OpConstant, t_u32, c0, 0, 4u << 16 | OpConstant, t_u32, c1, 1, 4u << 16 | OpConstant, t_u32, c2, 2, 4u << 16 | OpConstant, t_u32, csem, 0x108);   // (AcquireRelease | WorkgroupMemory)
+            for (int k = 0; k < ng; k++) PUT(4u << 16 | OpVariable, p_wg, var0 + (uint32_t)k, SCWorkgroup);
+        }
+        if (op == OpEntryPoint && ng && w[1] >= 0x10400) {   // from SPIR-V 1.4 the entry point lists every global it uses
+            size_t at = o.n; if (!put_n(&o, a, len)) FAIL("out of memory");
+            for (int k = 0; k < ng; k++) PUT(var0 + (uint32_t)k);
+            o.w[at] = (uint32_t)(o.n - at) << 16 | OpEntryPoint; continue;
+        }
+        if (op == OpLabel) last_pred = 0;
+        if (i >= first_fn) {
+            if ((op == OpAccessChain || op == OpInBoundsAccessChain) && a[3] < bound && bi[a[3]] >= BIEq) { top[a[2]] = bi[a[3]] << 2 | (cval[a[4]] - 1); continue; }   // (a chain's id is no block: top[] is free there)
+            if (op == OpLoad && a[3] < bound && top[a[3]] >= (uint32_t)BIEq << 2) {   // a mask's word: the lane's own bit, those below, those above
+                uint32_t kind = top[a[3]] >> 2, l = nb, s = nb + 1;
+                if (top[a[3]] & 3) { PUT(4u << 16 | OpCopyObject, a[1], a[2], c0); continue; }
+                nb += 2; PUT(4u << 16 | OpLoad, t_u32, l, li, 5u << 16 | OpShiftLeftLogical, t_u32, kind == BIEq ? a[2] : s, kind == BILe || kind == BIGt ? c2 : c1, l);
+                if (kind == BILt || kind == BILe) PUT(5u << 16 | OpISub, a[1], a[2], s, c1);
+                else if (kind != BIEq) PUT(5u << 16 | OpISub, a[1], a[2], c0, s);
+                continue;
+            }
+            if (op == OpGNUBallot && count[warp_root(par, a[2])]) {
+                if (a[4] != last_pred) {   // (the translator asks twice, for the two words of a 64-lane ballot)
+                    uint32_t v = var0 + (uint32_t)g++, l = nb, bit = nb + 1, mine = nb + 2, was = nb + 3; last_word = nb + 4; nb += 5; last_pred = a[4];
+                    PUT(5u << 16 | OpAtomicStore, v, c2, c0, c0, 4u << 16 | OpControlBarrier, c2, c2, csem, 4u << 16 | OpLoad, t_u32, l, li, 5u << 16 | OpShiftLeftLogical, t_u32, bit, c1, l,
+                        6u << 16 | OpSelect, t_u32, mine, a[4], bit, c0, 7u << 16 | OpAtomicOr, t_u32, was, v, c2, c0, mine, 4u << 16 | OpControlBarrier, c2, c2, csem, 4u << 16 | OpLoad, t_u32, last_word, v);
+                }
+                PUT(7u << 16 | OpCompositeConstruct, a[1], a[2], last_word, c0, c0, c0); (*gathered)++; continue;
+            }
+            if (op == OpLoad && lane && a[3] == lane) { PUT(a[0], a[1], a[2], li); if (len > 4 && !put_n(&o, a + 4, len - 4)) FAIL("out of memory"); continue; }
+            if (lane && index) for (uint32_t k = 1; k < len; k++) if (a[k] == lane && op != OpExtInst && op != OpCompositeExtract) FAIL("instruction %u uses the lane ID's variable", op);
+        }
+        if (!put_n(&o, a, len)) FAIL("out of memory");
+        if (lane && !index && i + 3 == lane_dec) o.w[o.n - 1] = BILocalInvocationIndex;   // no index input yet (two may not name one built-in): the lane ID's becomes it
+    }
+    o.w[3] = emit ? nb : bound; *out_nw = o.n;
+    free(mem);
+    return o.w;
+fail:
+    free(mem); free(o.w);
+    return NULL;
+#undef PUT
+#undef FAIL
+}
+
 // vka_spv_gs_claim: a geometry shader that writes memory, made to write it once per primitive. The Adreno 840 runs a geometry shader several times for each primitive (three
 // times for a triangle in and three vertices out, counted with an atomic add per gl_PrimitiveIDIn), each run executing the whole body: whatever the shader writes to memory
 // is written that many times. Donkey Kong Bananza's terrain culling shader 5d537f7630ec3671 added each surviving triangle 3 times to its chunk's indirect draw record and wrote

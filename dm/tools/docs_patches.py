@@ -103,6 +103,8 @@ SWITCH_BINDING = [
     ('turnip_env', '', {'what': "Mesa's own variables for Turnip (TU_DEBUG=sysmem)", 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "a driver limit measured per game: Turnip picks GMEM or sysmem per pass by memory traffic alone, and Vulkan gives the host no say in it; a driver that weighed the binning pass's vertex work would make it unneeded"}),
     ('gpu_timestamps', '', {'what': 'timestamp reports per segment', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'what hardware records: {DEFAULT_SOON}'}),
+    ('dlss_input_range', '', {'what': "the input sizes NVN2's DLSS offers a dynamic resolution", 'now': 'game', 'goal': 'host', 'purpose': 'frame rate',
+     'why': "the SDK's own range per quality mode, answered as the optimal size alone until it is known that every game draws right below it"}),
     ('mem_map_limit', '', {'what': 'MapPhysicalMemory limited to the application pool', 'now': 'game', 'goal': 'host', 'purpose': 'memory',
      'why': "Horizon's limit; off by default because Ace Attorney Investigations Collection maps a little more than its profile's 1 GB pool, which is the thing to fix"}),
     ('alloc_big_align', '', {'what': "StandardAllocator blocks of 64 KB and more aligned to 64 KB", 'now': 'host', 'goal': 'host', 'purpose': 'memory',

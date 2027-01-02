@@ -4,6 +4,7 @@
 // until the shader side lands. Every transfer op is followed by a full memory barrier: correct, not fast
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_rectake.h"
 #include "vka_rb.h"
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_timestamp.h"
@@ -1371,7 +1372,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     vka_rp_end();   // (the inline updates kept in the pass are copied there: "Inline uniform updates")
     if (g_inline_ub.n) { VRED_ONCE("inline uniform batch still staged at the submission's end: flushed there"); ub_flush(g_cb); }   // before the write-back and the HOST barrier
     vka_disp_settle(g_cb);   // the submission's last dispatches before the steps below and the next submission's (vka_draw.c "Dispatch order")
-    vka_tex_writeback(g_cb);   // linear textures the GPU wrote, back into their storage for the CPU
+    vka_tex_writeback(g_cb, fence);   // linear textures the GPU wrote, back into their storage for the CPU
     vka_tex_pfb_commit(g_cb, fence);   // the texture IDs its shaders read through the pool: copied out for the host (the barrier below) and cleared (vka_tex.c "Texture pool reads")
     VkMemoryBarrier mb ={VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT};
     vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
@@ -2226,11 +2227,11 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_COPY_T2T: copy_log(h.op, a); if (g_cb) copy_t2t(a); break;
         case OP_DLSS: if (!S.rc_skip && g_cb) dlss_eval(a); break;
         case OP_BARRIER: if (g_cb && !bar_kept && !bar_covered) { int32_t bits; memcpy(&bits, a, 4); if (!vka_gbar_game(g_cb, (uint32_t)bits)) vka_barrier(g_cb); } break;   // (vka_gbar.c: between dispatches, a compute-to-compute barrier at the next one)
-        case OP_DRAW: if (!S.rc_skip && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mdx_before_draw(p, d); uint64_t sk = oq_sk0(); vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); oq_sk1(sk); }
+        case OP_DRAW: if (!S.rc_skip && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); if (d != &t) { vka_rec_take(&t, d, sizeof t); d = &t; } g_stat_draws++; mdx_before_draw(p, d); uint64_t sk = oq_sk0(); vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); oq_sk1(sk); }
                       else if (!S.rc_skip && g_oq_count) { g_oq_lost++; g_oqs_skip++; } break;   // (dropped with no command buffer: counts 1, Occlusion queries)
-        case OP_DRAW_IDX: if (!S.rc_skip && g_cb) { p_draw_idx t; g_stat_draws++; mdx_before_draw(p, NULL); uint64_t sk = oq_sk0(); vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); oq_sk1(sk); }
+        case OP_DRAW_IDX: if (!S.rc_skip && g_cb) { p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t); if (d != &t) { vka_rec_take(&t, d, sizeof t); d = &t; } g_stat_draws++; mdx_before_draw(p, NULL); uint64_t sk = oq_sk0(); vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, d); oq_sk1(sk); }
                           else if (!S.rc_skip && g_oq_count) { g_oq_lost++; g_oqs_skip++; } break;
-        case OP_DISPATCH: mdx_write(); if (g_cb) vka_dispatch(&S.d, a); break;
+        case OP_DISPATCH: mdx_write(); if (g_cb) { p_dispatch t; vka_rec_take(&t, a, sizeof t); vka_dispatch(&S.d, &t); if (vka_rec_moved(&t, a, sizeof t)) VRED_ONCE("the dispatch record at %p changed while it was replayed: the game recorded over a list still in use", a); } break;
         case OP_DRAW_TEX: if (g_cb) draw_tex(a); if (g_oq_count && !S.rc_skip) { g_oq_lost++; g_oqs_skip++; } break;
         default: break;   // state: taken by vka_state_op above
         }

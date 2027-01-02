@@ -35,6 +35,7 @@ struct dm_game_rt {
     const char *turnip_env;   // the TURNIP_ENV row (Mesa's variables, vka_driver.c); NULL: a pack from a packer before it
     int low_ram_place_part_mb, low_ram_img_cache_max_mb;   // the LOW_RAM_* rows (vka_lowram.h); 0: not set, or a pack from a packer before them
     int tex_soft;   // the TEX_SOFT row (vka_tex.c "Soft textures"); 0: not set (off), or a pack from a packer before it
+    int dlss_lower_div, dlss_upper_div;   // the DLSS_* rows (dlss_input_range; hle_nvn.c dlss_range); 0: no range, or a pack from a packer before them
     uint64_t core_mask; int ideal_core;   // the NPDM's cores (CORE_MASK / IDEAL_CORE rows); core_mask 0: a pack from a packer before them (hle_thread.c takes a Switch 1's 0x7)
     const char *modules[DM_GAME_RT_MAXMOD]; int nmod;
     struct dm_game_ver vers[DM_GAME_RT_MAXVER]; int nvers;
@@ -91,6 +92,8 @@ int dm_game_load(const char *path);
 #define DM_GAME_LOW_RAM_PLACE_PART_MB (dm_game.low_ram_place_part_mb)
 #define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB (dm_game.low_ram_img_cache_max_mb)
 #define DM_GAME_TEX_SOFT (dm_game.tex_soft)
+#define DM_GAME_DLSS_LOWER_DIV (dm_game.dlss_lower_div)
+#define DM_GAME_DLSS_UPPER_DIV (dm_game.dlss_upper_div)
 #define DM_GAME_NWINDOW_FN (dm_game.nwfn)
 #define DM_GAME_NRES_LEVELS (dm_game.nrlv)
 #define DM_GAME_NTEXT_PATCH (dm_game.ntpt)

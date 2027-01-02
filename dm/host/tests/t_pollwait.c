@@ -129,6 +129,20 @@ int main(void) {
         }
     }
     puts("PASS: up to four recurring yield signatures back off, moving loops and three poll targets do not");
+    {   // Empty message queue polls (dm_mq_poll): one queue from one caller backs off after 2 ms; a message, a gap, another queue or an SVC in between never does
+        uint64_t q1 = 0, q2 = 0; thr_t *self = pthread_getspecific(g_keythr); self->mq_run = 0; b0 = backoffs();
+        for (int i = 0; i < MQ_POLL_MIN + 199; i++) { atomic_fetch_add(&poll_clock, 10000); dm_mq_poll(&q1, 1, 0); }
+        assert(backoffs() == b0); atomic_fetch_add(&poll_clock, 10000); dm_mq_poll(&q1, 1, 0); assert(backoffs() == b0 + 1);
+        for (int mode = 0; mode < 4; mode++) {
+            self->mq_run = 0; b0 = backoffs();
+            for (int i = 0; i < 1000; i++) {
+                atomic_fetch_add(&poll_clock, mode == 0 ? 30000 : 10000); if (mode == 1) self->nsvc++;
+                dm_mq_poll(mode == 2 && i & 1 ? &q2 : &q1, 1, mode == 3 && i % 100 == 99);
+            }
+            assert(backoffs() == b0);
+        }
+    }
+    puts("PASS: a loop of empty message queue polls backs off; messages, gaps, SVCs and two queues do not");
     r[0] = ev_w; svc_thread(0x16, r); r[0] = ev_r; svc_thread(0x16, r);
     return 0;
 }

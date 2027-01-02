@@ -72,7 +72,7 @@ class Batch(unittest.TestCase):
         self.assertIn('if (!ub_batch_on) { if (g_inline_ub.n) ub_flush(g_cb);', self.ex)
         self.assertIn('ub_flush(g_cb); VRED("command record of size', self.ex)
         sc = body(self.src, 'static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {')
-        ordered(self, sc, 'vka_rp_end();', 'if (g_inline_ub.n)', 'vka_tex_writeback(g_cb);', 'VK_PIPELINE_STAGE_HOST_BIT', 'vkEndCommandBuffer')
+        ordered(self, sc, 'vka_rp_end();', 'if (g_inline_ub.n)', 'vka_tex_writeback(g_cb, fence);', 'VK_PIPELINE_STAGE_HOST_BIT', 'vkEndCommandBuffer')
         ck = body(self.src, 'static void chunk(void) {')
         ordered(self, ck, 'if (g_inline_ub.n)', 'vka_up_flush();', 'part_submit')
 

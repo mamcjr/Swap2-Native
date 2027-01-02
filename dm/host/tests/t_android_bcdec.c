@@ -50,7 +50,7 @@ int main(void) {
                                                   for (int k = 16; k < 20; k++) ok &= e[r * 20 + k] == 0xBEEF; }
         CHECK(ok, "BC6H: RGBA halves, alpha 1.0, inside the row");
     }
-    {   // Transcode kind mapping (ASTC 4x4 for BC1 / BC3, EAC for BC4 / BC5; BC2 / BC6H / BC7 stay decoded)
+    {   // Transcode kind mapping (ASTC 4x4 for BC1 / BC3, EAC for BC4 / BC5; BC2 and signed BC6H stay decoded)
         VkFormat tto; uint8_t dblk;
         CHECK(vka_bc_transcode_kind(VK_FORMAT_BC1_RGBA_SRGB_BLOCK, &tto, &dblk) == VKA_BC1_ASTC && tto == VK_FORMAT_ASTC_4x4_UNORM_BLOCK && dblk == 16, "BC1 -> ASTC 4x4");
         CHECK(vka_bc_transcode_kind(VK_FORMAT_BC3_UNORM_BLOCK, &tto, &dblk) == VKA_BC3_ASTC && tto == VK_FORMAT_ASTC_4x4_UNORM_BLOCK && dblk == 16, "BC3 -> ASTC 4x4");
@@ -58,7 +58,9 @@ int main(void) {
         CHECK(vka_bc_transcode_kind(VK_FORMAT_BC4_SNORM_BLOCK, &tto, &dblk) == VKA_BC4S_EAC && tto == VK_FORMAT_EAC_R11_SNORM_BLOCK && dblk == 8, "BC4S -> EAC R11 SNORM");
         CHECK(vka_bc_transcode_kind(VK_FORMAT_BC5_UNORM_BLOCK, &tto, &dblk) == VKA_BC5U_EAC && tto == VK_FORMAT_EAC_R11G11_UNORM_BLOCK && dblk == 16, "BC5U -> EAC RG11 UNORM");
         CHECK(vka_bc_transcode_kind(VK_FORMAT_BC5_SNORM_BLOCK, &tto, &dblk) == VKA_BC5S_EAC && tto == VK_FORMAT_EAC_R11G11_SNORM_BLOCK && dblk == 16, "BC5S -> EAC RG11 SNORM");
-        CHECK(!vka_bc_transcode_kind(VK_FORMAT_BC7_UNORM_BLOCK, &tto, &dblk) && !vka_bc_transcode_kind(VK_FORMAT_BC2_UNORM_BLOCK, &tto, &dblk) && !vka_bc_transcode_kind(VK_FORMAT_BC6H_UFLOAT_BLOCK, &tto, &dblk), "BC2/BC6H/BC7 stay uncompressed decode");
+        CHECK(vka_bc_transcode_kind(VK_FORMAT_BC7_SRGB_BLOCK, &tto, &dblk) == VKA_BC7_ASTC && tto == VK_FORMAT_ASTC_4x4_UNORM_BLOCK && dblk == 16, "BC7 -> ASTC 4x4");
+        CHECK(vka_bc_transcode_kind(VK_FORMAT_BC6H_UFLOAT_BLOCK, &tto, &dblk) == VKA_BC6U_ASTC && tto == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && dblk == 16, "BC6H UFLOAT -> ASTC 4x4 HDR");
+        CHECK(!vka_bc_transcode_kind(VK_FORMAT_BC2_UNORM_BLOCK, &tto, &dblk) && !vka_bc_transcode_kind(VK_FORMAT_BC6H_SFLOAT_BLOCK, &tto, &dblk), "BC2 / signed BC6H stay uncompressed decode");
     }
     {   // Transcode rows: verify row stride/padding and non-zero valid ASTC/EAC output blocks (never all-zero ASTC error block)
         uint8_t src1[2 * 24] = {0}, dst1[2 * 48]; memset(dst1, 0x5A, sizeof dst1);
