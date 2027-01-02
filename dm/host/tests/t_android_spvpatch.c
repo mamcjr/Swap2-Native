@@ -551,11 +551,11 @@ int main(void) {
         CHECK(!vka_spv_exact_float(src, 3, &on3, &ns3, e, sizeof e) && e[0], "not SPIR-V: refused with a reason");
     }
     {   // vka_spv_subgroup_warp: a mesh program's compute form on subgroups smaller than a 32-lane warp. One module, assembled here: the lane ID read, with one ballot
-        // kind 0: a vote (word 0 compared with 0); 1: counted (OpBitCount); 2: no LocalInvocationIndex input; 3: a 64-lane workgroup; 4: a shuffle; 5: no subgroup use
-        for (int kind = 0; kind < 6; kind++) {
+        // kind 0: a vote (word 0 compared with 0); 1: counted (OpBitCount), 6: counted inside a selection; 2: no LocalInvocationIndex input; 3: a 64-lane workgroup; 4: a shuffle; 5: no subgroup use
+        for (int kind = 0; kind < 7; kind++) {
             uint32_t m[256]; size_t n = 0;
 #define I(op, ...) do { uint32_t a_[] = {0, __VA_ARGS__}; size_t c_ = sizeof a_ / 4; a_[0] = (uint32_t)c_ << 16 | (op); memcpy(m + n, a_, sizeof a_); n += c_; } while (0)
-            enum { MAIN = 1, LANE, LII, OUT, VOID, FNT, U32, BOOL, V4, PIN, PWG, C0, C3, L0, V1, V2, B, W0, R, TRUE_, END_ };
+            enum { MAIN = 1, LANE, LII, OUT, VOID, FNT, U32, BOOL, V4, PIN, PWG, C0, C3, L0, V1, V2, B, W0, R, TRUE_, L1, L2, END_ };
             const uint32_t h[5] = {0x07230203, 0x00010300, 0, END_, 0}; memcpy(m, h, 20); n = 5;
             I(17, 1); I(17, 61); I(17, 64); I(17, 65); I(14, 0, 1);
             if (kind == 2) I(15, 5, MAIN, 0x6e69616d, 0, LANE); else if (kind == 5) I(15, 5, MAIN, 0x6e69616d, 0, LII); else I(15, 5, MAIN, 0x6e69616d, 0, LANE, LII);
@@ -569,18 +569,25 @@ int main(void) {
             size_t fn = n;
             I(54, VOID, MAIN, 0, FNT); I(248, L0); I(61, U32, V1, kind == 5 ? LII : LANE);
             if (kind == 4) I(345, U32, V2, C3, V1, C0);
-            else if (kind != 5) {
+            if (kind == 6) { I(247, L2, 0); I(250, TRUE_, L1, L2); I(248, L1); }
+            if (kind != 4 && kind != 5) {
                 I(339, V4, B, C3, TRUE_); I(81, U32, W0, B, 0);
-                if (kind == 1) I(205, U32, R, W0); else I(171, BOOL, R, W0, C0);
+                if (kind == 1 || kind == 6) I(205, U32, R, W0); else I(171, BOOL, R, W0, C0);
             }
+            if (kind == 6) { I(249, L2); I(248, L2); }
             I(62, OUT, V1); I(253); I(56);
 #undef I
-            size_t sn = 0; char serr[256] = "x"; uint32_t *s = vka_spv_subgroup_warp(m, n, &sn, serr, sizeof serr);
+            size_t sn = 0; int ng = -1; char serr[256] = "x"; uint32_t *s = vka_spv_subgroup_warp(m, n, &sn, &ng, serr, sizeof serr);
             if (val) CHECK(validate(m, n, "subgroup warp input"), "kind %d: the test's module is valid", kind);
-            if (kind == 1 || kind == 3 || kind == 4) { CHECK(!s && serr[0] && serr[0] != 'x', "kind %d refused with a reason", kind); free(s); continue; }
+            if (kind == 3 || kind == 4 || kind == 6) { CHECK(!s && serr[0] && serr[0] != 'x', "kind %d refused with a reason", kind); free(s); continue; }
             if (kind == 5) { CHECK(!s && !serr[0], "no subgroup use: nothing to do (%s)", serr); free(s); continue; }
-            CHECK(s && sn == n, "kind %d rewritten (%s)", kind, serr);
+            CHECK(s && (kind == 1 || sn == n), "kind %d rewritten (%s)", kind, serr);
             if (!s) continue;
+            if (kind == 1) {
+                CHECK(ng == 1 && !count_op(s, sn, 339) && count_op(s, sn, 224) == 2 && count_op(s, sn, 241) == 1, "the counted ballot: %d gathered, one atomic or between two barriers", ng);
+                if (val) CHECK(validate(s, sn, "subgroup warp, gathered"), "kind 1: valid");
+                free(s); continue;
+            }
             int diff = 0, lane_reads = 0, idx = 0; for (size_t i = 0; i < n; i++) diff += s[i] != m[i];
             for (size_t i = 5; i < sn; i += s[i] >> 16) {
                 if (i >= fn && (s[i] & 0xffff) == 61) lane_reads += s[i + 3] == LANE;

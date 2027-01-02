@@ -479,21 +479,21 @@ static void single_lane(uint64_t key, int stage, uint32_t **w, size_t *nb) {
 }
 // A task or mesh program's compute form (without VK_EXT_mesh_shader) on a device whose compute subgroups are smaller than a 32-lane warp and cannot be pinned to one (Mali, 16
 // lanes): the lane ID read from the workgroup instead (vka_spv_subgroup_warp). Until 2027-01-02 such a module went through single_lane as a compute shader, without the red
-// line its stage deserves: all 32 invocations took themselves for lane 0 and wrote vertex 0, and the draw lost its geometry. A program that needs the whole warp (a ballot
-// that counts lanes, a shuffle) still does, now with the line. DM_VK_MESH_WARP=0 (restart): as before. 1 = done, 0 = not this device or not needed
+// line its stage deserves: all 32 invocations took themselves for lane 0 and wrote vertex 0, and the draw lost its geometry. A program that needs the whole warp (a shuffle, a
+// ballot that counts lanes inside a branch) still does, now with the line. DM_VK_MESH_WARP=0 (restart): as before. 1 = done, 0 = not this device or not needed
 static int mesh_warp(uint64_t key, uint32_t **w, size_t *nb) {
     if (!g_sg_one[DMSH_VK_STAGE_CS] || V.subgroup_max > 32) return 0;
     static int on = -1; if (on < 0) on = VKA_ENV("DM_VK_MESH_WARP", 1) != 0;
-    size_t on_w = 0; char e[256] = ""; uint32_t *o = NULL;
+    size_t on_w = 0; int ng = 0; char e[256] = ""; uint32_t *o = NULL;
     if (!(V.subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) || !(V.subgroup_ops & VK_SUBGROUP_FEATURE_BALLOT_BIT)) snprintf(e, sizeof e, "the device has no subgroup ballots in compute shaders");
-    else if (on) { o = vka_spv_subgroup_warp(*w, *nb / 4, &on_w, e, sizeof e); if (!o && !e[0]) return 0; }
+    else if (on) { o = vka_spv_subgroup_warp(*w, *nb / 4, &on_w, &ng, e, sizeof e); if (!o && !e[0]) return 0; }
     else snprintf(e, sizeof e, "DM_VK_MESH_WARP=0");
     static _Atomic int n, nr;
     if (!o) { int k = atomic_fetch_add(&nr, 1) + 1; if (k <= 8 || !(k & (k - 1)))
         VRED("task or mesh program %016llx: its subgroup operations run as one lane (the device's compute subgroups are %u lanes, a warp is 32; %s): its output is likely wrong (%d programs so far)",
              (unsigned long long)key, V.subgroup_size, e, k); return 0; }
     int k = atomic_fetch_add(&n, 1) + 1; if (k <= 2 || !(k & (k - 1)))
-        VLOG("task or mesh program %016llx: lane ID read from the workgroup, its votes over the device's %u-lane subgroups (DM_VK_MESH_WARP; %d programs so far)", (unsigned long long)key, V.subgroup_size, k);
+        VLOG("task or mesh program %016llx: lane ID read from the workgroup, its votes over the device's %u-lane subgroups, %d ballots gathered over the warp (DM_VK_MESH_WARP; %d programs so far)", (unsigned long long)key, V.subgroup_size, ng, k);
     free(*w); *w = o; *nb = on_w * 4; return 1;
 }
 // Shuffles of lane (lane & -32) | k as two constant-lane broadcasts (vka_spv_shuffle_halves): Turnip has no arbitrary-index shuffle and ir3 makes each such shuffle a loop of
