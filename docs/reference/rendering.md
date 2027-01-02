@@ -1605,6 +1605,30 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Then (2026-12-07, every game, after Peanuts Native `1f682386`, MIT): depth sampled after the pass wrote it, with no game barrier.** `bar_hazard` covers a draw that samples a target only after a barrier kept inside the pass; a draw with no barrier before it that samples the pass's depth / stencil attachment after earlier draws of the pass wrote it stayed in the pass. Vulkan leaves that read undefined; on a tiler the writes are still in tile memory or the depth cache and the read sees the image as it was before them, tile by tile (Peanuts Native found it on Batman: Arkham Knight's road decals, 16-pixel blocks on Turnip; not a game here). `vka_draw.c` ("Depth sampled after the pass wrote it") notes a write of the pass (`R.dwrote`) at a draw with depth or stencil writes (`vka_dloop.h` `vka_ds_writes`), a depth or stencil clear inside the pass (`vka_rp_clear`) and a CLEAR load op or late clear at its begin; a later draw that samples the depth attachment, or what may share its memory (`dfeed_sampled`: `vka_tex_id_in_pass` asked with the depth attachment alone as the pass's set, then the whole set put back), ends the pass first (`vka_dfeed_split`); a pass just begun with a depth clear whose first draw samples that depth is ended and begun again with LOAD. Bindings the walk could not read and direct pool reads are not looked at. Not ported from Peanuts: its read-then-write rule (`R.dread`) and its kept feedback loops (`VKA_DREAD_KEEP` and its switch), since the replay announces no attachment feedback loop (no `VK_EXT_attachment_feedback_loop_dynamic_state`), so draws that each sample and write depth split before each one after the first of its pass; nor its switch that takes Turnip's passes holding an occlusion query out of tile memory (`vka_oqsys.h` there, off by default, not phone-checked), which announces a feedback loop through that same extension. `DM_VK_DEPTH_FEEDBACK_SPLIT=0` (live, default 1) leaves such draws in their pass, as before; each fragment shader that causes a split is logged once (`depth feedback split: fragment … samples the depth its pass wrote`, the first 16) and the replay statistics add `depth feedback splits per frame`. Unit test: `t_android_dloop` (`dm/host/tests`). Compile-checked with the NDK; open: a phone run (the split count and GPU time on the games here, any picture change).
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) (from the code; not yet measured on the phone: the count says how many of the level's passes the switch can merge).
 
+### A clear inside the pass of a level that a draw sampled before a barrier (Android)
+
+- **Symptom:** (Android) no game here shows it yet; upstream, a target cleared and drawn again in one pass is wrong where an earlier draw of the pass read it.
+- **Cause:** a game barrier is taken inside the open pass when nothing in it wrote memory ([Game barriers ending the draw pass](#game-barriers-ending-the-draw-pass-on-the-vulkan-replay)), and a clear of a bound target becomes `vkCmdClearAttachments`. That clear is in rasterization order with the draws' attachment accesses only, so an earlier draw that samples the level may read it after the clear, though the game's barrier lies between them.
+- **Fix:** `vka_fbreads.h` keeps which attachments of the pass its draws sampled (`vka_tex.c` `view_of`; a shader that reads the texture pool counts for all) and which of those before an ordering barrier (`vka_rp_game_barrier`); a colour clear of such a level ends the pass and is made outside it (`vka_rp_clear`). From Banana Native `c6a81d55` and `dd2453b1` (MIT). The same change clears the texels after a buffer texture's end in the last row of its image once (`vka_tbuf.c`).
+- **Check:** `make -C dm/host/tests GAME=<id> build/t_android_fbreads && dm/host/tests/build/t_android_fbreads`.
+- **Found on:** upstream; [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) is the game whose passes take the most barriers inside.
+
+### A command record the game writes over while it is replayed (Android)
+
+- **Symptom:** (Android) the app closes inside the driver's `vkCmdCopyBuffer` at an indirect dispatch (seen by another port in Ocarina of Time), or `[RED] the dispatch record at … changed while it was replayed`.
+- **Cause:** the replay runs on a thread of its own and read a dispatch's argument address from the game's command memory at each use. Where the game recorded over that memory in between, the address read 0 when its buffer was looked up and not 0 when the group counts were copied: a copy from a null buffer.
+- **Fix:** `vka_exec.c` takes each draw and dispatch record once (`vka_rectake.h`) and uses that copy. Still open: why the game records over a list that is being replayed; the line names it when it happens.
+- **Check:** `t_android_fbreads`, as above.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md), in 3decker-NX (`4073fc866`); not reproduced here.
+
+### A copied-back linear texture named a later submission's fence (Android)
+
+- **Symptom:** (Android) what the CPU writes into a linear texture the GPU had rendered stays missing for a frame or more.
+- **Cause:** the copy back into guest memory stored `vka_fence_last()` as the submission to wait for, and the worker may already have reserved a later frame's; until that one was done the CPU's writes did not count as newer.
+- **Fix:** `vka_tex_writeback` takes the fence of the submission being recorded (`sub_commit`). From Banana Native `f173fa35` (MIT).
+- **Check:** the APK build; no test reproduces the order.
+- **Found on:** upstream.
+
 ### Texture pool slots written again unchanged on the Vulkan replay
 
 - **Symptom:** (Android) none in the picture: replay CPU time in `vkUpdateDescriptorSets` for texture pool slots (descriptor set 1, bindings 0 and 2) that already hold the view being written. Every registration dirties its texture ID, and a pool read, a remade image or the pool reads' blind fallback dirty many at once.

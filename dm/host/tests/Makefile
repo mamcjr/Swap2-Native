@@ -102,6 +102,7 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 	$(B)/t_android_smap
 	$(B)/t_android_color_alias
 	$(B)/t_android_tbuf_index
+	$(B)/t_android_fbreads
 	$(B)/t_aac_asc
 	$(B)/t_android_lowram
 	$(B)/t_android_texlimit
@@ -569,6 +570,10 @@ $(B)/t_android_smap: t_android_smap.c $(VKA)/vka_smap.h | $(B)
 run: $(B)/t_android_color_alias
 $(B)/t_android_color_alias: t_android_color_alias.c $(VKA)/vka_color_alias.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_color_alias.c
+# Attachments sampled before a game barrier inside a pass (vka_fbreads.h), and command records copied once for the replay (vka_rectake.h)
+run: $(B)/t_android_fbreads
+$(B)/t_android_fbreads: t_android_fbreads.c $(VKA)/vka_fbreads.h $(VKA)/vka_rectake.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_android_fbreads.c
 # Images of buffer textures: hash lookup, packing, idle and least-recent drops (vka_tbuf_index.h)
 run: $(B)/t_android_tbuf_index
 $(B)/t_android_tbuf_index: t_android_tbuf_index.c $(VKA)/vka_tbuf_index.h | $(B)

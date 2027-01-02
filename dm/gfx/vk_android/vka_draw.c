@@ -645,10 +645,10 @@ int vka_pass_keep(void) { return g_pass_keep; }
 // shipped it on since v0.2.0 (eden/v0.3.11 vka_draw.c). Live, default 1 since 2026-11-13 (was 0; the phone A/B is open: docs/reference/rendering.md); the counts and
 // why kept passes ended later are in the replay statistics line either way
 int vka_rp_game_barrier(uint32_t bits) {
-    (void)bits;
     if (!R.on) return 0;
     g_bar_in++;
     if (R.swrite || !VKA_ENV("DM_VK_BAR_KEEP", 1)) return 0;
+    if (bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT)) vka_tex_order_reads();
     R.bar_pending = 1; g_bar_kept++;
     return 1;
 }
@@ -708,6 +708,7 @@ int vka_rp_clear(const p_set_rt *rt, int has_rt, const vka_dstate *d, const vka_
     if (ci < 0 && R.dnone) { g_dnone_splits++; return 0; }   // its depth is not stored ("Depth the pass only reads"): the clear is done outside, after the pass ends
     if (ci >= 0 ? ci >= 8 || !R.cf[ci] || R.cnl[ci] != nl || nl != R.layers : ((c->asp & VK_IMAGE_ASPECT_DEPTH_BIT) && !R.df) || ((c->asp & VK_IMAGE_ASPECT_STENCIL_BIT) && !R.sf) || R.dnl != nl || nl != R.layers) return 0;
     if ((uint32_t)rc.offset.x + rc.extent.width > R.area.extent.width || (uint32_t)rc.offset.y + rc.extent.height > R.area.extent.height) return 0;
+    if (ci >= 0 && vka_tex_ordered_read(c->im, c->lv)) return 0;   // (a draw sampled this level before a barrier: cleared outside, after the pass; vka_fbreads.h)
     VkClearAttachment ca = {c->asp, ci >= 0 ? (uint32_t)ci : 0, c->in}; VkClearRect cr = {rc, 0, nl};
     vk.vkCmdClearAttachments(g_cb, 1, &ca, 1, &cr);
     if (ci < 0) R.dwrote = 1;   // ("Depth sampled after the pass wrote it")
@@ -1712,14 +1713,14 @@ static int bar_hazard(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
 // the depth attachment alone as the pass's set, then the pass's whole set put back (view_of cuts views of the pass's own targets by it)
 static int dfeed_sampled(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
     if (!R.dimg) return 0;
-    vka_img *one = R.dimg; uint32_t lv = R.dlv; int hit = 0;
+    vka_img *one = R.dimg; uint32_t lv = R.dlv; int hit = 0; vkfb_reads marks = vka_tex_fb_reads(NULL);
     vka_tex_feedback(&one, &lv, 1);
     for (int st = 0; st < VKA_NSTAGE && !hit; st++) {
         if (!sh[st] || (st == 1 && d->rast_discard)) continue;
         const vka_res *r = g_wk.r[st];
         for (int i = 0; i < g_wk.n[st] && !hit; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].tid && vka_tex_id_in_pass(r[i].tid)) hit = 1;
     }
-    vka_tex_feedback(R.fbim, R.fblv, R.nfb);
+    vka_tex_feedback(R.fbim, R.fblv, R.nfb); vka_tex_fb_reads(&marks);
     return hit;
 }
 static void dfeed_note(const vka_shader *fs) {   // a split counted, and logged once per fragment shader (the first 16)

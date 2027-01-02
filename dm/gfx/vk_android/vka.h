@@ -275,6 +275,7 @@ uint64_t vka_gpu_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSi
 int vka_gpu_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // 1 = [addr, addr + len) is one run of vka_gpu_addr_run
 int vka_gpu_addr_bda(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda);   // vka_gpu_view and the device address of addr (0 = none)
 int vka_gpu_view(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // commands that take a buffer and offset: vka_gpu_addr (a virtual pool's window, or its page table when the range is one physical run)
+uint64_t vka_addr_mem(uint64_t addr, uint64_t len, VkDeviceMemory *mem, VkDeviceSize *off, VkDeviceSize *room);   // the placed segment's memory object and id, 0 = none (vka_tbuf.c "In place")
 uint64_t vka_addr_run_need(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, const char *why);   // vka_gpu_addr_run after placing a pool no command placed (mtl_pool_need; Banana Native 78ce310c): copies, fills, inline updates
 // A texel buffer view of the placed guest bytes at addr (at most bytes, whole texels of texel bytes) in format f, storage or uniform: kept per segment buffer, offset,
 // range and format, destroyed with the segment's buffer; *range the bytes it covers. NULL with why (a sentence) when it cannot be made
@@ -425,7 +426,7 @@ void vka_tex_own(vka_img *im, VkCommandBuffer cb);
 void vka_tex_top_stats(char *b, size_t n);           // the largest live images, whatever their content (the memory census, when images grow by 128 MiB)
 void vka_tex_big_stats(char *b, size_t n);           // the largest images the GPU has not written, with what sampled them and what lies over their storage (DM_VK_BIGIMG_MB)
 int vka_rp_is_open(void);                            // a render pass is open in the replay's command buffer (vka_draw.c)
-void vka_tex_writeback(VkCommandBuffer cb);   // mtl_sub_commit, after the last pass
+void vka_tex_writeback(VkCommandBuffer cb, uint64_t fence);   // mtl_sub_commit, after the last pass
 void vka_tex_gobpack_init(void);              // prepare the GOB-packing compute pipeline at device init
 int vka_tex_mip_copy(VkCommandBuffer cb, uint64_t src, uint64_t dst, uint64_t n);   // explicit GPU buffer copy of an unambiguous GPU-written tiled 2D color mip chain (1 = handled)
 VkImageView vka_view(vka_img *im, VkFormat fmt, VkImageViewType type, VkImageAspectFlags aspect, uint32_t level, uint32_t nlevels, uint32_t layer, uint32_t nlayers, const VkComponentMapping *swz);
@@ -494,6 +495,10 @@ void vka_ctl_shot_done(VkFence fence);
 VkImageView vka_tex_id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout);   // texture ID id as a view of shape dim (DMSH_VK_DIM_*); VK_NULL_HANDLE = none fits
 void vka_tex_id_desc(int id, char *b, size_t n);   // texture ID id described for a [RED] line
 void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n);   // the open pass's attachments and their levels (n 0: none; ims NULL: no pass open), for vka_tex_id_view
+#include "vka_fbreads.h"
+vkfb_reads vka_tex_fb_reads(const vkfb_reads *set);   // the marks of its attachments the draws sampled; set: put these in their place
+void vka_tex_order_reads(void);                      // a game barrier taken inside the pass: what was sampled so far is ordered before what follows
+int vka_tex_ordered_read(const vka_img *im, uint32_t level);   // that attachment level was sampled before such a barrier
 int vka_tex_id_in_pass(int id);   // texture ID id's image is an attachment of the open pass (vka_tex_feedback's set), may share memory with one, or is not known
 int vka_tex_id_buffer(int id, uint64_t *addr, uint64_t *bytes, VkFormat *fmt, uint32_t *texel);   // a buffer texture's storage, bytes and texel buffer format; 0 = not a buffer texture (or no format)
 // Buffer textures read through sampled-image bindings (vka_tbuf.c): an image of 16384-texel rows (a 1D image for a 1D binding) in format f, copied from the guest memory

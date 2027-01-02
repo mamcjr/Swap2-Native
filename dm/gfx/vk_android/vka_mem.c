@@ -918,6 +918,14 @@ uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *
     }
     return n;
 }
+// The memory object of the placed segment that holds all of [addr, addr + len): its id (never used again for another segment), 0 = none, or memory an image cannot be bound to
+// without more (an exported or hardware buffer alias). *off: addr in it, *room: the bytes from there to its end
+uint64_t vka_addr_mem(uint64_t addr, uint64_t len, VkDeviceMemory *mem, VkDeviceSize *off, VkDeviceSize *room) {
+    seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp, 0);
+    if (!g || g->refs <= 0 || !g->mem || g->fd_alias || g->hi - addr < len) return 0;
+    *mem = g->mem; *off = addr - g->lo; *room = g->hi - addr;
+    return g->id;
+}
 // A GPU address the game binds as a buffer (Banana Native v0.3.52 #588): a placed segment's, or one in an NVN sparse (virtual) pool, which no segment holds: its address
 // runs through the pool's page table to the physical pool's bytes (hle_nvn.c nvn_sparse_run: the physical address of addr and how many bytes from it are one contiguous
 // physical run, a hole or another run ending it, since one VkBuffer cannot span both), which are placed and bound instead. Weak: a host without the page-table lookup
