@@ -211,3 +211,20 @@ HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEm", "blocks of 64 KB and more 
     }
     return p;
 }
+
+// Message queues polled without waiting: the SDK's own functions, on the host stack (Drag x Drive's polling thread has a 4 KB guest stack), then dm_mq_poll (hle_thread.c)
+typedef uint8_t (*mq_try_fn)(uint64_t *, void *);
+static uint8_t mq_try(_Atomic(mq_try_fn) *fp, const char *name, uint64_t *out, void *q, void *ra) {
+    mq_try_fn fn = atomic_load_explicit(fp, memory_order_acquire);
+    if (!fn) { fn = (mq_try_fn)guest_sym(name); if (!fn) die("%s not found in the SDK", name); atomic_store_explicit(fp, fn, memory_order_release); }
+    uint8_t got = fn(out, q); dm_mq_poll(q, (uint64_t)(uintptr_t)dm_bigstack_caller(ra), got != 0);
+    return got;
+}
+#define MQ_TRY_LIGHT "_ZN2nn2os27TryReceiveLightMessageQueueEPmPNS0_21LightMessageQueueTypeE"
+#define MQ_TRY "_ZN2nn2os22TryReceiveMessageQueueEPmPNS0_16MessageQueueTypeE"
+HLE_FORCE_BIG(MQ_TRY_LIGHT, "the SDK's own; a loop of empty polls backs off (dm_mq_poll)", uint8_t, h_os_mq_try_light, uint64_t *out, void *q) {
+    static _Atomic(mq_try_fn) f; return mq_try(&f, MQ_TRY_LIGHT, out, q, __builtin_return_address(0));
+}
+HLE_FORCE_BIG(MQ_TRY, "the SDK's own; a loop of empty polls backs off (dm_mq_poll)", uint8_t, h_os_mq_try, uint64_t *out, void *q) {
+    static _Atomic(mq_try_fn) f; return mq_try(&f, MQ_TRY, out, q, __builtin_return_address(0));
+}

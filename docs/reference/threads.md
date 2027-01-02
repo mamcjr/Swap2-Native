@@ -259,6 +259,14 @@ The yield back-off (`DM_YIELD_BACKOFF`), yield pacing (`DM_YIELD_PACE`) and the 
 - **Check:** NDK `clang -fsyntax-only` of `hle_thread.c`. Upstream's added `t_pollwait` cases were not ported: `t_pollwait` includes `hle_thread.c` and builds on the Mac only (`mach/mach_time.h`, arm64 signal context; it fails to build in WSL on x86-64). Not measured on a game here.
 - **Found on:** upstream: title `01007ED02424E000` (no profile here), whose audio thread made 4.7 million `WaitForAddress(wait if equal, timeout 0)` calls a second, a whole core at 4 W of CPU ([nxnative issue #1768](https://github.com/seedds/nxnative/issues/1768)), and LucaSystem's Summer Pockets REFLECTION BLUE and Little Busters! Converted Edition, whose `PreLoad` threads made about 6.5 million such calls a second at 6.15–6.35 W on the Mac (nxnative PR #3336).
 
+### Empty message queue polls
+
+- **Symptom:** one guest thread takes a whole host core and its profile is `nn::os::TryReceiveLightMessageQueue` or `TryReceiveMessageQueue`, with no SVC.
+- **Cause:** the SDK answers an empty queue without an SVC, so a loop that polls one passes none of the waits the host paces.
+- **Fix:** both functions are wrapped (`hle_os.c`) and run the SDK's own code; 64 empty polls in a row of one queue from one caller, with no SVC and under 20 µs between two, back off as a run of yields does (`dm_mq_poll`, `hle_thread.c`; `DM_YIELD_BACKOFF`). A message, a gap, another queue or an SVC begins again. From nxnative `e6854355` in Banana Native `8011e0e1`'s form (MIT).
+- **Check:** `t_pollwait`.
+- **Found on:** upstream: Drag x Drive's controller thread (992 ms of CPU a second). Not measured on a game here.
+
 ### Yields that make progress return at once (`thr_yield`)
 
 - **Symptom:** a loading screen sits for a minute with the CPU nearly idle; one thread yields thousands of times a second, every yield a back-off sleep (the power line's top yielder, with as many back-off sleeps).
