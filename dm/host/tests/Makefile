@@ -442,7 +442,7 @@ yield-pace: $(B)/t_yield_pace
 $(B)/t_yield_pace: t_yield_pace.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-format -Wno-unused-function -Wno-unused-variable $(YP_ASIF) -I.. $(GINC) -o $@ t_yield_pace.c -lpthread -lm
 # The Android host's pure parts (dm/host/android): resampler, channel map, SPS size, MediaCodec picture layouts; gamepad / touch / sensor mapping
-run: $(B)/t_android_av $(B)/t_android_input $(B)/t_android_paclift $(B)/t_android_threadname $(B)/t_android_shlib $(B)/t_android_layerreq $(B)/t_android_spvpatch $(B)/t_android_imgmem $(B)/t_android_zshare $(B)/t_android_bcdec $(B)/t_android_placedkill $(B)/t_android_place $(B)/t_android_low1 $(B)/t_android_hostmem
+run: $(B)/t_android_av $(B)/t_android_input $(B)/t_android_paclift $(B)/t_android_threadname $(B)/t_android_shlib $(B)/t_android_layerreq $(B)/t_android_spvpatch $(B)/t_android_imgmem $(B)/t_android_zshare $(B)/t_android_bcdec $(B)/t_android_bc67 $(B)/t_android_placedkill $(B)/t_android_place $(B)/t_android_low1 $(B)/t_android_hostmem
 $(B)/t_android_av: t_android_av.c ../android/av_android.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_av.c
 $(B)/t_android_input: t_android_input.c ../android/input_map.c ../android/input_map.h ../motion_fusion.h ../dm_input.h | $(B)
@@ -494,8 +494,12 @@ $(B)/t_android_guestmap: t_android_guestmap.c ../plat/plat_guestmap.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_guestmap.c
 $(B)/t_android_placedkill: t_android_placedkill.c $(VKA)/vka_placedkill.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_placedkill.c
-$(B)/t_android_bcdec: t_android_bcdec.c $(VKA)/vka_bcdec.h $(VKA)/vka_bc1_astc.c $(VKA)/vka_bc3_astc.c $(VKA)/vka_bc_eac.c ../../third_party/bcdec/bcdec.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -pthread -I.. -I../../third_party/vulkan-headers/include -o $@ t_android_bcdec.c $(VKA)/vka_bc1_astc.c $(VKA)/vka_bc3_astc.c $(VKA)/vka_bc_eac.c
+$(B)/t_android_bcdec: t_android_bcdec.c $(VKA)/vka_bcdec.h $(VKA)/vka_bc1_astc.c $(VKA)/vka_bc3_astc.c $(VKA)/vka_bc_eac.c $(VKA)/vka_bc67_astc.c ../../third_party/bcdec/bcdec.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -pthread -I.. -I../../third_party/vulkan-headers/include -o $@ t_android_bcdec.c $(VKA)/vka_bc1_astc.c $(VKA)/vka_bc3_astc.c $(VKA)/vka_bc_eac.c $(VKA)/vka_bc67_astc.c
+# BC7 and BC6H blocks fitted into ASTC 4x4, read back with a decoder of the test's own, and BC6H into E5B9G9R9 (vka_bc67_astc.c, vka_bcdec.h); without the shift check: bcdec shifts
+# into an int's sign bit on some of the random blocks
+$(B)/t_android_bc67: t_android_bc67.c $(VKA)/vka_bcdec.h $(VKA)/vka_bc67_astc.h $(VKA)/vka_bc67_astc.c $(VKA)/vka_bc1_astc.c $(VKA)/vka_bc3_astc.c $(VKA)/vka_bc_eac.c ../../third_party/bcdec/bcdec.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -fno-sanitize=shift -pthread -I.. -I../../third_party/vulkan-headers/include -o $@ t_android_bc67.c $(VKA)/vka_bc1_astc.c $(VKA)/vka_bc3_astc.c $(VKA)/vka_bc_eac.c $(VKA)/vka_bc67_astc.c -lm
 # Large memory pools placed by parts: the range arithmetic (vka_place.h; vka_mem.c mtl_pool_need)
 $(B)/t_android_place: t_android_place.c $(VKA)/vka_place.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_place.c

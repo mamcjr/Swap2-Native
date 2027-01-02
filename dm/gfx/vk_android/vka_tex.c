@@ -140,7 +140,9 @@ static int fmt_of_slow(int nf, vka_fmt *o) {
 decoded:;
     // A BC format on a GPU without BC textures (Mali, Xclipse): where the GPU has ASTC 4x4 / EAC (ETC2), BC1 / BC3 are transcoded to ASTC 4x4 and BC4 / BC5 to EAC R11 / RG11
     // (2-4x less image memory than decoding to RGBA8 / R8 / RG8; DM_VK_BC_TRANSCODE=0 decodes all BC to uncompressed texels, =2 forces transcode even on GPUs with native BC).
-    // Other BC formats (BC2, BC6H, BC7) or formats whose target lacks support fall back to uncompressed CPU decode (vka_bcdec.h, bc_copy below); the blocks' own layout stays in bpb / bw / bh.
+    // BC7 becomes ASTC 4x4 and unsigned BC6H ASTC 4x4 HDR, fitted again (4x and 8x less than RGBA8 / RGBA16F: Zelda: Ocarina of Time's baked light is some 85 MiB of blocks
+    // in one scene, 500 MiB decoded; DM_VK_BC67_ASTC=0 decodes these two). Without ASTC HDR, BC6H goes into E5B9G9R9. Other BC formats (BC2, signed BC6H) or formats whose
+    // target lacks support fall back to uncompressed CPU decode (vka_bcdec.h, bc_copy below); the blocks' own layout stays in bpb / bw / bh.
     // DM_VK_BC_DECODE=1 (restart, a diagnostic) decodes to uncompressed on a GPU that has BC.
     uint8_t dec = 0, tb = 0, dec_blk = 0;
     { VkFormat to = e.vk; uint8_t t2 = 0; int k = vka_bc_kind(e.vk, &to, &t2);
@@ -150,7 +152,8 @@ decoded:;
       if (k && (force || tx >= 2 || no_bc)) {
           VkFormat tto = VK_FORMAT_UNDEFINED; uint8_t dblk = 0;
           int tk = (!force && tx > 0 && (no_bc || tx >= 2)) ? vka_bc_transcode_kind(e.vk, &tto, &dblk) : 0;
-          const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+          const int fitted = tk == VKA_BC7_ASTC || tk == VKA_BC6U_ASTC; if (fitted && !VKA_ENV("DM_VK_BC67_ASTC", 1)) tk = 0;
+          const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | (fitted ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
           if (tk && (feats(tto) & need) == need && (!e.srgb || (feats(srgb_twin(tto)) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) {
               static _Atomic int told_tx; if (!atomic_exchange(&told_tx, 1))
                   VLOG("BC textures: %s: transcoded on the CPU to ASTC 4x4 / EAC where supported (first: NVN format %#x into VkFormat %d; DM_VK_BC_TRANSCODE=0: uncompressed decode)",
@@ -158,6 +161,7 @@ decoded:;
               if (tk >= VKA_BC4U_EAC) bc_eac_warmup_start_dir(getenv("DM_TEMP"));
               dec = (uint8_t)tk; tb = 0; dec_blk = dblk; e.vk = tto;
           } else {
+              if (tk == VKA_BC6U_ASTC && (feats(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) & need) == need) { k = VKA_BC6U_E5; to = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32; t2 = 4; }   // (no ASTC HDR)
               static _Atomic int told; if (!atomic_exchange(&told, 1))
                   VLOG("BC textures: %s: decoded on the CPU into uncompressed images (first: NVN format %#x into VkFormat %d; 4 to 8 times the blocks' memory)",
                        force ? "DM_VK_BC_DECODE=1" : "this GPU has none", nf, to);
@@ -2045,6 +2049,12 @@ void vka_tex_top_stats(char *b, size_t n) {
         l += (size_t)snprintf(b + l, n - l, "; serial %llu %ux%ux%u, %u layers, %u levels, target %d, format %d: %.1f MiB, %s%s%s%s, %d refs, sampled by %u draws", (unsigned long long)im->serial,
                               im->w, im->h, im->depth, im->layers, im->levels, im->d.target, im->d.format, im->m.size / 1048576.0, im->mode < 4 ? mode[im->mode] : "?",
                               im->gpu_owned ? ", GPU-written" : "", im->m.z ? ", zero-shared" : "", im->superseded ? ", superseded" : "", im->refs, im->nsamp); }
+    // (the block-compressed textures by format, in image memory: what a GPU without BC pays for each, and how it holds them)
+    static const char *const bcn[] = {"BC1", "BC2", "BC3", "BC4", "BC5", "BC6H", "BC7", "ASTC"}; uint64_t bm[8] = {0}; uint32_t bk[8] = {0}; VkFormat bf[8] = {0};
+    for (int i = 0; i < g_nlive; i++) { const vka_img *im = g_live[i]; int f = im->d.format, k = f == 0x41 || f == 0x42 || f == 0x45 || f == 0x46 ? 0 : f == 0x43 || f == 0x47 ? 1 : f == 0x44 || f == 0x48 ? 2 : f == 0x49 || f == 0x4A ? 3
+                                         : f == 0x4B || f == 0x4C ? 4 : f == 0x4F || f == 0x50 ? 5 : f == 0x4D || f == 0x4E ? 6 : im->f.bw > 1 ? 7 : -1;
+        if (k >= 0) { bm[k] += im->m.size; bk[k]++; bf[k] = im->f.vk; } }
+    for (int k = 0; k < 8 && l < n; k++) if (bk[k]) l += (size_t)snprintf(b + l, n - l, "; %s %.0f MiB in %u (VkFormat %d)", bcn[k], bm[k] / 1048576.0, bk[k], bf[k]);
     pthread_mutex_unlock(&g_tmu);
 }
 void vka_tex_big_stats(char *b, size_t n) {
