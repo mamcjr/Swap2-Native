@@ -190,7 +190,7 @@ class Invariant(unittest.TestCase):
         self.assertTrue(f.endswith('\n    if (cb) vka_barrier(cb);'))   # (body stops before the closing brace)
         e = src('vka_exec.c')
         self.assertIn('vka_tex_prepare(g_cb);\n    vka_barrier(g_cb);', e)
-        i = e.index('vka_tex_writeback(g_cb);')
+        i = e.index('vka_tex_writeback(g_cb, fence);')
         self.assertIn('vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT', e[i:i + 900])
 
     def test_callers(self):
